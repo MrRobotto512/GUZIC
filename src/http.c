@@ -322,9 +322,18 @@ static long request(const char *first_url, const Request *r) {
       log_msg("http: %s failed: %s (%d) %s [os error %ld]", r->what, curl_easy_strerror(rc), (int)rc,
               detail, os_err);
     }
+    /* When curl closes a connection it says goodbye over TLS and waits for
+       the server's reply. On the console that wait never ends if the server
+       stays quiet (Google's does), so the socket is shut first: the wait then
+       ends at once. Each request uses its own connection, so nothing is lost. */
+    curl_socket_t sock = CURL_SOCKET_BAD;
+    if (curl_easy_getinfo(c, CURLINFO_ACTIVESOCKET, &sock) == CURLE_OK && sock != CURL_SOCKET_BAD)
+      shutdown(sock, SHUT_RDWR);
+    if (g_http_trace) log_msg("http: %s finished with HTTP %ld; closing", r->what, code);
     curl_slist_free_all(hdrs);
     curl_slist_free_all(resolve);
     curl_easy_cleanup(c);
+    if (g_http_trace) log_msg("http: closed");
     if (!more) return code;
   }
   log_msg("http: %s gave up after %d redirects", r->what, MAX_HOPS);
