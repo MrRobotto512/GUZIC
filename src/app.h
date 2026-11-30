@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.2.3"
+#define APP_VERSION "0.2.6"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -60,6 +60,7 @@ typedef struct {
   size_t len;
 } Buf;
 
+extern bool g_http_trace;
 void  http_init(void);
 long  http_get(const char *url, const char *bearer, Buf *out);
 long  http_post_form(const char *url, const char *body, Buf *out);

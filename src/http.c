@@ -16,17 +16,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include <curl/curl.h>
 
 #define MAX_HOPS 6
 
 static char g_ca_path[600];
+
+bool g_http_trace; /* log curl's connection details (set while diagnosing) */
 
 #ifdef DT_APP
 /* Should OpenSSL find no source of randomness inside the app's sandbox, it
@@ -89,12 +93,68 @@ void http_init(void) {
 /* ------------------------------------------------------------ name lookups */
 
 typedef struct {
-  char   host[128], ip[48];
+  char   host[128], ip[64];
   time_t when;
 } DnsEntry;
 
 static DnsEntry        g_dns[16];
 static pthread_mutex_t g_dns_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Asks a public DNS server for a host's IPv4 address directly, over UDP.
+   Used when the system's own lookup fails or answers 0.0.0.0, which the
+   console's does for some names (Google's among them). */
+static bool dns_query(const char *server, const char *host, char *ip, size_t n) {
+  unsigned char q[300], a[1500];
+  size_t        len = 12;
+  memset(q, 0, 12);
+  q[0] = (unsigned char)(rand() & 0xff);
+  q[1] = (unsigned char)(rand() & 0xff);
+  q[2] = 1; /* recursion desired */
+  q[5] = 1; /* one question */
+  for (const char *label = host; *label;) {
+    size_t k = strcspn(label, ".");
+    if (k == 0 || k > 63 || len + k + 6 > sizeof q) return false;
+    q[len++] = (unsigned char)k;
+    memcpy(q + len, label, k);
+    len += k;
+    label += k + (label[k] == '.');
+  }
+  q[len++] = 0;
+  q[len++] = 0, q[len++] = 1; /* type A */
+  q[len++] = 0, q[len++] = 1; /* class IN */
+
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s < 0) return false;
+  struct sockaddr_in to = {0};
+  to.sin_family = AF_INET;
+  to.sin_port   = htons(53);
+  inet_pton(AF_INET, server, &to.sin_addr);
+  struct timeval tv = {2, 0};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  ssize_t got = -1;
+  if (connect(s, (struct sockaddr *)&to, sizeof to) == 0 && send(s, q, len, 0) == (ssize_t)len)
+    got = recv(s, a, sizeof a, 0);
+  close(s);
+  if (got < 12 || a[0] != q[0] || a[1] != q[1] || (a[3] & 0x0f) != 0) return false;
+
+  int    answers = a[6] << 8 | a[7];
+  size_t pos     = 12;
+  /* skip the question: name, then type and class */
+  while (pos < (size_t)got && a[pos]) pos += (a[pos] & 0xc0) == 0xc0 ? 1 : (size_t)a[pos] + 1;
+  pos += 5;
+  for (int i = 0; i < answers && pos + 12 <= (size_t)got; i++) {
+    while (pos < (size_t)got && a[pos] && (a[pos] & 0xc0) != 0xc0) pos += (size_t)a[pos] + 1;
+    pos += (pos < (size_t)got && (a[pos] & 0xc0) == 0xc0) ? 2 : 1;
+    if (pos + 10 > (size_t)got) break;
+    int type = a[pos] << 8 | a[pos + 1], rdlen = a[pos + 8] << 8 | a[pos + 9];
+    pos += 10;
+    if (pos + (size_t)rdlen > (size_t)got) break;
+    if (type == 1 && rdlen == 4 && (a[pos] | a[pos + 1] | a[pos + 2] | a[pos + 3]))
+      return inet_ntop(AF_INET, a + pos, ip, (socklen_t)n) != NULL;
+    pos += (size_t)rdlen;
+  }
+  return false;
+}
 
 /* Looks up an IPv4 address for `host`, remembering answers for ten minutes. */
 static bool lookup(const char *host, char *ip, size_t n) {
@@ -111,16 +171,27 @@ static bool lookup(const char *host, char *ip, size_t n) {
   struct addrinfo hints = {0}, *res = NULL;
   hints.ai_family   = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
-  int rc = getaddrinfo(host, NULL, &hints, &res);
-  if (rc != 0 || !res) {
-    log_msg("net: cannot look up %s: %s", host, rc ? gai_strerror(rc) : "no address");
-    if (res) freeaddrinfo(res);
-    return false;
+  int  rc = getaddrinfo(host, NULL, &hints, &res);
+  if (getenv("GUZIC_DNS_DIRECT")) rc = EAI_FAIL; /* developer aid: exercise the fallback */
+  bool ok = false;
+  /* The console's lookup can list an IPv6 address first even though IPv4 was
+     asked for, so go by each entry's own family, and ignore 0.0.0.0. */
+  for (const struct addrinfo *ai = rc == 0 ? res : NULL; ai && !ok; ai = ai->ai_next) {
+    if (ai->ai_family != AF_INET || !ai->ai_addr) continue;
+    const struct sockaddr_in *sa = (const struct sockaddr_in *)ai->ai_addr;
+    if (sa->sin_addr.s_addr == 0) continue;
+    ok = inet_ntop(AF_INET, &sa->sin_addr, ip, (socklen_t)n) != NULL;
   }
-  const struct sockaddr_in *sa = (const struct sockaddr_in *)res->ai_addr;
-  bool ok = inet_ntop(AF_INET, &sa->sin_addr, ip, (socklen_t)n) != NULL;
-  freeaddrinfo(res);
+  if (res) freeaddrinfo(res);
+  if (!ok) {
+    static const char *const servers[] = {"1.1.1.1", "8.8.8.8", "9.9.9.9"};
+    for (size_t i = 0; i < sizeof servers / sizeof servers[0] && !ok; i++)
+      ok = dns_query(servers[i], host, ip, n);
+    log_msg("net: the system lookup for %s gave nothing usable; asking DNS directly %s", host,
+            ok ? "worked" : "failed too");
+  }
   if (!ok) return false;
+  if (g_http_trace) log_msg("net: %s is at %s", host, ip);
 
   pthread_mutex_lock(&g_dns_lock);
   DnsEntry *slot = &g_dns[0];
@@ -141,7 +212,7 @@ static struct curl_slist *resolve_for(const char *url) {
   if (u && curl_url_set(u, CURLUPART_URL, url, 0) == CURLUE_OK &&
       curl_url_get(u, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
       curl_url_get(u, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK) {
-    char ip[48], entry[256];
+    char ip[64], entry[256];
     struct in_addr literal;
     if (inet_pton(AF_INET, host, &literal) != 1 && lookup(host, ip, sizeof ip)) {
       snprintf(entry, sizeof entry, "%s:%s:%s", host, port, ip);
@@ -170,6 +241,15 @@ typedef struct {
   CURL          *c;
   const Request *r;
 } Hop;
+
+/* curl's own account of a connection, line by line, for the log. */
+static int on_debug(CURL *c, curl_infotype type, char *data, size_t len, void *user) {
+  (void)c, (void)user;
+  if (type != CURLINFO_TEXT || !g_http_trace) return 0;
+  while (len && (data[len - 1] == '\n' || data[len - 1] == '\r')) len--;
+  log_msg("curl: %.*s", (int)(len > 300 ? 300 : len), data);
+  return 0;
+}
 
 static size_t on_body(char *p, size_t size, size_t n, void *user) {
   Hop *h    = user;
@@ -212,6 +292,8 @@ static long request(const char *first_url, const Request *r) {
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, on_progress);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)r);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, on_debug);
+    curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
     if (r->timeout) curl_easy_setopt(c, CURLOPT_TIMEOUT, r->timeout);
     if (resolve) curl_easy_setopt(c, CURLOPT_RESOLVE, resolve);
     /* the sign-in token and the form are for the first host only */
@@ -235,7 +317,10 @@ static long request(const char *first_url, const Request *r) {
         more = true;
       }
     } else if (rc != CURLE_ABORTED_BY_CALLBACK) {
-      log_msg("http: %s failed: %s (%d) %s", r->what, curl_easy_strerror(rc), (int)rc, detail);
+      long os_err = 0;
+      curl_easy_getinfo(c, CURLINFO_OS_ERRNO, &os_err);
+      log_msg("http: %s failed: %s (%d) %s [os error %ld]", r->what, curl_easy_strerror(rc), (int)rc,
+              detail, os_err);
     }
     curl_slist_free_all(hdrs);
     curl_slist_free_all(resolve);

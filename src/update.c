@@ -118,6 +118,25 @@ static void set_state(int state, const char *fmt, const char *arg) {
 static int check_thread(void *arg) {
   (void)arg;
   Buf  reply;
+  static bool tested;
+  char        flag[600];
+  data_path(flag, sizeof flag, "nettest");
+  FILE *want = tested ? NULL : fopen(flag, "r");
+  if (want) {
+    /* Diagnosis, switched on by a file named "nettest" in the data folder:
+       talk to the two services once at start-up and log how it went. The
+       POST carries nothing and Google answers it with an error. */
+    fclose(want);
+    tested       = true;
+    g_http_trace = true;
+    long t = http_post_form("https://oauth2.googleapis.com/token", "grant_type=none", &reply);
+    log_msg("nettest: google token endpoint answered HTTP %ld (%zu bytes)", t, reply.len);
+    free(reply.data);
+    t = http_get(RELEASE_URL, NULL, &reply);
+    log_msg("nettest: github answered HTTP %ld (%zu bytes)", t, reply.len);
+    free(reply.data);
+    g_http_trace = false;
+  }
   long code = http_get(RELEASE_URL, NULL, &reply);
   if (code == 404) {
     free(reply.data);
