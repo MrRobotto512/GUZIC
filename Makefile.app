@@ -50,7 +50,7 @@ APP_SYS  := -lkernel -lSceLibcInternal -lSceNet
 APP_WRAP := sceKeyboardInit sceKeyboardOpen sceKeyboardClose sceKeyboardReadState \
             sceImeDialogInit sceImeDialogGetStatus sceImeDialogGetResult sceImeDialogTerm \
             sceKernelAllocateMainDirectMemory sceVideoOutOpen \
-            malloc calloc realloc posix_memalign free
+            malloc calloc realloc posix_memalign free fcntl
 
 all: $(APP_OUT)/eboot.bin
 

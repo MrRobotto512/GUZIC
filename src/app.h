@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.2.2"
+#define APP_VERSION "0.2.3"
 
 /* ---------------------------------------------------------------- util.c */
 

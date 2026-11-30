@@ -1359,6 +1359,17 @@ int main(int argc, char *argv[]) {
       update_told = true;
     }
 
+    /* Developer aid: a file named "quit" in the data folder (put there over
+       FTP) closes the app, so a new build can be started without the pad. */
+    if (g_frame % 30 == 0) {
+      char quit[600];
+      data_path(quit, sizeof quit, "quit");
+      if (remove(quit) == 0) {
+        log_msg("quit file found");
+        running = false;
+      }
+    }
+
     g_frame++;
     art_pump();
     viz_update();

@@ -160,3 +160,56 @@ unsigned long long ZSTD_trace_decompress_begin(const void *dctx) {
 void ZSTD_trace_decompress_end(unsigned long long ctx, const void *trace) {
   (void)ctx, (void)trace;
 }
+
+/* curl marks every socket close-on-exec with fcntl(F_SETFD), and treats a
+ * refusal as a failed connection. Inside an app the console's sockets refuse
+ * it ("Invalid argument"). Makefile.app routes fcntl here (--wrap): calls go
+ * through, and the ones a socket refuses are answered in a way that lets
+ * networking code carry on. Each kind of refusal is logged once. */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+
+int __real_fcntl(int fd, int cmd, ...);
+
+int __wrap_fcntl(int fd, int cmd, ...) {
+  static int told;
+  va_list    ap;
+  va_start(ap, cmd);
+  long arg = va_arg(ap, long);
+  va_end(ap);
+
+  int r = __real_fcntl(fd, cmd, arg);
+  if (r >= 0) return r;
+  int why = errno;
+  int bit = cmd == F_SETFD ? 1 : cmd == F_GETFD ? 2 : cmd == F_SETFL ? 4 : cmd == F_GETFL ? 8 : 16;
+  if (!(told & bit)) {
+    told |= bit;
+    fprintf(stderr, "app: fcntl(%d, cmd %d, 0x%lx) refused: errno %d\n", fd, cmd, arg, why);
+  }
+  switch (cmd) {
+  case F_SETFD: /* close-on-exec means nothing here: an app never execs */
+  case F_GETFD:
+    return 0;
+  case F_GETFL:
+    return O_RDWR;
+  case F_SETFL: {
+    /* the only flag networking code changes is O_NONBLOCK; set it the
+       socket way instead */
+    int on = (arg & O_NONBLOCK) != 0;
+    if (ioctl(fd, FIONBIO, &on) == 0) return 0;
+    if (setsockopt(fd, SOL_SOCKET, 0x1200 /* the console's SO_NBIO */, &on, sizeof on) == 0) return 0;
+    if (!(told & 32)) {
+      told |= 32;
+      fprintf(stderr, "app: could not make socket %d %sblocking: errno %d\n", fd, on ? "non-" : "", errno);
+    }
+    errno = why;
+    return -1;
+  }
+  default:
+    errno = why;
+    return -1;
+  }
+}
