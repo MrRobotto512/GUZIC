@@ -16,6 +16,7 @@ add_executable(drivetunes
     src/library.c
     src/sync.c
     src/player.c
+    src/picker.c
     src/dr_impl.c
     vendor/cJSON.c
     vendor/qrcodegen.c
@@ -24,6 +25,6 @@ add_executable(drivetunes
 target_include_directories(drivetunes PRIVATE src vendor)
 target_compile_definitions(drivetunes PRIVATE _GNU_SOURCE)
 set_source_files_properties(src/main.c src/util.c src/http.c src/auth.c
-                            src/library.c src/sync.c src/player.c
+                            src/library.c src/sync.c src/player.c src/picker.c
                             PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
 target_link_libraries(drivetunes PRIVATE PkgConfig::DEPS m)

@@ -121,3 +121,35 @@ bool config_load(const char *path) {
 
   return g_cfg.client_id[0] && g_cfg.client_secret[0] && g_cfg.redirect_uri[0];
 }
+
+Settings g_settings;
+
+void settings_load(void) {
+  char path[600];
+  memset(&g_settings, 0, sizeof g_settings);
+  data_path(path, sizeof path, "settings.json");
+  char *text = read_file(path, NULL);
+  if (!text) return;
+  cJSON *root = cJSON_Parse(text);
+  free(text);
+  const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "root_id");
+  if (cJSON_IsString(id)) {
+    g_settings.chosen = true;
+    copy_str(root, "root_id", g_settings.root_id, sizeof g_settings.root_id);
+    copy_str(root, "root_path", g_settings.root_path, sizeof g_settings.root_path);
+  }
+  cJSON_Delete(root);
+}
+
+bool settings_save(void) {
+  char   path[600];
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddStringToObject(root, "root_id", g_settings.root_id);
+  cJSON_AddStringToObject(root, "root_path", g_settings.root_path);
+  char *text = cJSON_PrintUnformatted(root);
+  data_path(path, sizeof path, "settings.json");
+  bool ok = text && write_file(path, text);
+  free(text);
+  cJSON_Delete(root);
+  return ok;
+}

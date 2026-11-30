@@ -29,7 +29,7 @@ APP_OUT  := $(OUT)/$(APP_ID)
 APP_TOOL := $(APP_KIT)/build/host/ps5-native-tool
 
 SRCS := src/main.c src/util.c src/http.c src/auth.c src/library.c src/sync.c \
-        src/player.c src/dr_impl.c vendor/cJSON.c vendor/qrcodegen.c \
+        src/player.c src/picker.c src/dr_impl.c vendor/cJSON.c vendor/qrcodegen.c \
         app/start.c app/heap.c
 OBJS := $(patsubst %.c,$(OUT)/obj/%.o,$(SRCS))
 

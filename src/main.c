@@ -277,13 +277,53 @@ static void go_up(void) {
 
 /* ----------------------------------------------------------------- screens */
 
-typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_BROWSE } Screen;
+typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_BROWSE } Screen;
 
 static bool g_configured;
+static bool g_picking; /* the folder picker was opened from the library */
+static int  g_pick_sel, g_pick_scroll;
 
 static Screen current_screen(void) {
   if (!g_configured) return SCR_SETUP;
-  return auth_state() == AUTH_OK ? SCR_BROWSE : SCR_SIGNIN;
+  if (auth_state() != AUTH_OK) return SCR_SIGNIN;
+  return g_picking || !g_settings.chosen ? SCR_PICK : SCR_BROWSE;
+}
+
+static void open_picker(void) {
+  g_pick_sel = g_pick_scroll = 0;
+  picker_open();
+}
+
+/* What to do once signed in: sync, or ask for the music folder first. */
+static void after_signin(void) {
+  if (g_settings.chosen)
+    sync_start();
+  else
+    open_picker();
+}
+
+static void pick_move(int delta) {
+  int n = picker_count();
+  g_pick_sel += delta;
+  if (g_pick_sel >= n) g_pick_sel = n - 1;
+  if (g_pick_sel < 0) g_pick_sel = 0;
+  if (g_pick_sel < g_pick_scroll) g_pick_scroll = g_pick_sel;
+  if (g_pick_sel >= g_pick_scroll + LIST_ROWS) g_pick_scroll = g_pick_sel - LIST_ROWS + 1;
+}
+
+/* Makes the folder shown in the picker the music folder and re-syncs. */
+static void pick_choose(void) {
+  if (picker_loading()) return;
+  snprintf(g_settings.root_id, sizeof g_settings.root_id, "%s", picker_current_id());
+  picker_path(g_settings.root_path, sizeof g_settings.root_path);
+  g_settings.chosen = true;
+  if (!settings_save()) log_msg("settings: could not save settings.json");
+  log_msg("settings: music folder is now %s", g_settings.root_path);
+  g_picking = false;
+  g_dir[0]  = 0;
+  g_scroll  = 0;
+  sync_stop();
+  sync_start();
 }
 
 static void fmt_time(char *out, size_t n, double sec) {
@@ -339,6 +379,51 @@ static void draw_signin(void) {
   text(g_font_s, C_DIM, tx, 640, 0, "Or open this address on your phone:");
   text(g_font_m, C_ACCENT, tx, 685, 0, url);
   text(g_font_s, C_DIM, tx, 800, 0, "The app only ever reads from your Drive.");
+}
+
+static void draw_pick(void) {
+  char path[600];
+  picker_path(path, sizeof path);
+  draw_header("");
+  text(g_font_b, C_TEXT, MARGIN, 104, 0, "Choose your music folder");
+  text(g_font_s, C_ACCENT, MARGIN, 160, W - 2 * MARGIN, path);
+
+  int top = LIST_TOP + 60, rows = LIST_ROWS - 1, n = picker_count();
+  if (picker_loading()) {
+    text_center(g_font_m, C_DIM, 480, "Reading Google Drive...");
+  } else if (picker_error()[0]) {
+    text_center(g_font_m, C_WARN, 450, picker_error());
+    text_center(g_font_s, C_DIM, 520, "Press Cross to try again.");
+  } else if (n == 0) {
+    text_center(g_font_m, C_DIM, 480, "No folders inside this one.");
+  }
+  if (g_pick_sel >= g_pick_scroll + rows) g_pick_scroll = g_pick_sel - rows + 1;
+  for (int row = 0; row < rows; row++) {
+    int i = g_pick_scroll + row;
+    if (i >= n) break;
+    int y = top + row * ROW_H;
+    if (i == g_pick_sel) fill(MARGIN - 20, y, W - 2 * MARGIN + 40, ROW_H - 6, C_SEL);
+    text(g_font_b, C_ACCENT, MARGIN, y + 8, 0, ">");
+    text(g_font_m, C_TEXT, MARGIN + 50, y + 8, W - 2 * MARGIN - 60, picker_name(i));
+  }
+  if (n > rows) {
+    int track_h = rows * ROW_H;
+    int bar_h   = track_h * rows / n;
+    fill(W - 50, top + (track_h - bar_h) * g_pick_scroll / (n - rows), 8, bar_h, C_PANEL);
+  }
+
+  fill(0, 880, W, 120, C_PANEL);
+  char use[700];
+  if (picker_current_id()[0])
+    snprintf(use, sizeof use, "Triangle: use \"%s\" as the music folder", strrchr(path, '/') ? strrchr(path, '/') + 2 : path);
+  else
+    snprintf(use, sizeof use, "Triangle: use my whole Drive");
+  text(g_font_b, C_TEXT, MARGIN, 898, W - 2 * MARGIN, use);
+  text(g_font_s, C_DIM, MARGIN, 950, W - 2 * MARGIN,
+       "Only MP3 and FLAC files in the chosen folder, and the folders inside it, are downloaded.");
+  text(g_font_s, C_DIM, MARGIN, 1022, W - 2 * MARGIN,
+       g_settings.chosen ? "Cross: open folder     Circle: back / cancel     Triangle: choose"
+                         : "Cross: open folder     Circle: back     Triangle: choose");
 }
 
 static void sync_summary(char *out, size_t n) {
@@ -428,7 +513,7 @@ static void draw_browse(void) {
 
   text(g_font_s, C_DIM, MARGIN, 1022, W - 2 * MARGIN,
        "Cross: open / play     Circle: back     Square: pause     L1 / R1: previous / next"
-       "     L2 / R2: seek     Triangle: sync     Options: shuffle all");
+       "     L2 / R2: seek     Triangle: sync     Options: shuffle     Touchpad: folder");
 
   if (g_toast[0] && SDL_GetTicks() < g_toast_until) {
     int tw = text_width(g_font_m, g_toast);
@@ -441,7 +526,8 @@ static void draw_browse(void) {
 
 typedef enum {
   ACT_NONE, ACT_UP, ACT_DOWN, ACT_PAGE_UP, ACT_PAGE_DOWN, ACT_OK, ACT_BACK,
-  ACT_PAUSE, ACT_PREV, ACT_NEXT, ACT_SYNC, ACT_SHUFFLE, ACT_SEEK_BACK, ACT_SEEK_FWD
+  ACT_PAUSE, ACT_PREV, ACT_NEXT, ACT_SYNC, ACT_SHUFFLE, ACT_SEEK_BACK, ACT_SEEK_FWD,
+  ACT_FOLDER
 } Action;
 
 static Action key_action(SDL_Keycode k) {
@@ -459,6 +545,7 @@ static Action key_action(SDL_Keycode k) {
   case SDLK_RIGHT:     return ACT_SEEK_FWD;
   case SDLK_s:         return ACT_SYNC;
   case SDLK_r:         return ACT_SHUFFLE;
+  case SDLK_f:         return ACT_FOLDER;
   default:             return ACT_NONE;
   }
 }
@@ -476,6 +563,8 @@ static Action button_action(Uint8 b) {
   case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return ACT_PREV;
   case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return ACT_NEXT;
   case SDL_CONTROLLER_BUTTON_START:         return ACT_SHUFFLE;
+  case SDL_CONTROLLER_BUTTON_TOUCHPAD:
+  case SDL_CONTROLLER_BUTTON_BACK:          return ACT_FOLDER;
   default:                                  return ACT_NONE;
   }
 }
@@ -484,6 +573,31 @@ static void do_action(Action a) {
   Screen scr = current_screen();
   if (scr == SCR_SIGNIN) {
     if (a == ACT_OK && auth_state() != AUTH_WAITING) auth_start_signin();
+    return;
+  }
+  if (scr == SCR_PICK) {
+    switch (a) {
+    case ACT_UP:        pick_move(-1); break;
+    case ACT_DOWN:      pick_move(1); break;
+    case ACT_PAGE_UP:   pick_move(-(LIST_ROWS - 1)); break;
+    case ACT_PAGE_DOWN: pick_move(LIST_ROWS - 1); break;
+    case ACT_OK:
+      if (picker_error()[0])
+        picker_retry();
+      else
+        picker_enter(g_pick_sel);
+      g_pick_sel = g_pick_scroll = 0;
+      break;
+    case ACT_BACK:
+      if (picker_loading()) break;
+      if (picker_up())
+        g_pick_sel = g_pick_scroll = 0;
+      else if (g_settings.chosen)
+        g_picking = false; /* leave the picker without changing anything */
+      break;
+    case ACT_SYNC: pick_choose(); break;
+    default: break;
+    }
     return;
   }
   if (scr != SCR_BROWSE) return;
@@ -501,6 +615,10 @@ static void do_action(Action a) {
   case ACT_SEEK_BACK: player_seek_rel(-10); break;
   case ACT_SEEK_FWD:  player_seek_rel(10); break;
   case ACT_SHUFFLE:   play_shuffled(); break;
+  case ACT_FOLDER:
+    g_picking = true;
+    open_picker();
+    break;
   case ACT_SYNC:
     if (sync_running())
       toast("Sync is already running.");
@@ -602,10 +720,11 @@ int main(int argc, char *argv[]) {
   player_init();
 
   if (g_configured) {
+    settings_load();
     g_lib = lib_load();
     build_view("");
     if (auth_load())
-      sync_start();
+      after_signin();
     else
       auth_start_signin();
   }
@@ -667,7 +786,7 @@ int main(int argc, char *argv[]) {
     bool signed_in = auth_state() == AUTH_OK;
     if (signed_in && !was_signed) {
       auth_stop();
-      sync_start();
+      after_signin();
     }
     if (!signed_in && was_signed && g_configured) {
       toast("Google sign-in expired.");
@@ -693,6 +812,7 @@ int main(int argc, char *argv[]) {
     switch (current_screen()) {
     case SCR_SETUP:  draw_setup(); break;
     case SCR_SIGNIN: draw_signin(); break;
+    case SCR_PICK:   draw_pick(); break;
     case SCR_BROWSE: draw_browse(); break;
     }
     if (selftest) {
@@ -713,6 +833,7 @@ int main(int argc, char *argv[]) {
 
   log_msg("shutting down");
   auth_stop();
+  picker_close();
   sync_stop();
   player_shutdown();
   TTF_Quit();

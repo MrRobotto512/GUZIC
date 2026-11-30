@@ -31,6 +31,18 @@ void  data_path(char *out, size_t n, const char *name);  /* <data_dir>/<name> */
 void  make_dir(const char *path);
 const char *file_ext(const char *name);                  /* "mp3", "flac" or "" */
 
+/* Choices made on screen, kept in <data>/settings.json. */
+typedef struct {
+  bool chosen;          /* a music folder (or the whole Drive) has been picked */
+  char root_id[64];     /* Drive folder id; "" = the whole Drive */
+  char root_path[512];  /* for display, e.g. "My Drive / Music" */
+} Settings;
+
+extern Settings g_settings;
+
+void settings_load(void);
+bool settings_save(void);
+
 /* ---------------------------------------------------------------- http.c */
 
 typedef struct {
@@ -99,10 +111,25 @@ typedef struct {
 
 extern SyncStatus g_sync;
 
+long     drive_get(const char *url, Buf *out);  /* authorised GET, retries once on 401 */
 void     sync_start(void);          /* no-op while a sync is running */
 bool     sync_running(void);
 void     sync_stop(void);           /* cancel and join */
 Library *sync_take_library(void);   /* new index from the last listing, or NULL */
+
+/* -------------------------------------------------------------- picker.c */
+
+void        picker_open(void);       /* start at the top of My Drive */
+void        picker_close(void);
+bool        picker_loading(void);
+const char *picker_error(void);
+int         picker_count(void);
+const char *picker_name(int i);
+void        picker_enter(int i);
+bool        picker_up(void);         /* false when already at the top */
+void        picker_retry(void);
+const char *picker_current_id(void); /* "" at the top */
+void        picker_path(char *out, size_t n);
 
 /* -------------------------------------------------------------- player.c */
 

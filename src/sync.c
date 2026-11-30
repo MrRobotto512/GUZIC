@@ -72,7 +72,7 @@ static void fail(const char *msg) {
 }
 
 /* GET with one retry on a fresh token if Google answers 401. */
-static long drive_get(const char *url, Buf *out) {
+long drive_get(const char *url, Buf *out) {
   char token[2048];
   out->data = NULL;
   out->len  = 0;
@@ -161,12 +161,20 @@ static bool list_drive(Nodes *folders, Nodes *files, Library *sizes) {
   return ok && !g_sync.cancel;
 }
 
-/* Builds "A/B/C" for the folder `parent` by walking up to the Drive root. */
-static void build_dir(const Nodes *folders, const char *parent, char *out, size_t n) {
+/* Builds "A/B/C" for the folder `parent` by walking up to the Drive root, or
+   up to the chosen music folder `root_id` when one is set. Returns false when
+   a music folder is set and `parent` is not inside it. */
+static bool build_dir(const Nodes *folders, const char *parent, const char *root_id, char *out,
+                      size_t n) {
   const char *chain[32];
-  int         depth = 0;
+  int         depth  = 0;
+  bool        inside = !*root_id;
   Node        key;
   while (*parent && depth < 32) {
+    if (*root_id && !strcmp(parent, root_id)) {
+      inside = true;
+      break;
+    }
     snprintf(key.id, sizeof key.id, "%s", parent);
     const Node *x = bsearch(&key, folders->v, (size_t)folders->n, sizeof(Node), cmp_node);
     if (!x) break; /* reached "My Drive", which the listing does not include */
@@ -178,6 +186,7 @@ static void build_dir(const Nodes *folders, const char *parent, char *out, size_
     size_t used = strlen(out);
     snprintf(out + used, n - used, "%s%s", chain[i], i ? "/" : "");
   }
+  return inside;
 }
 
 /* Applies the optional root_folder filter; returns false to skip the track. */
@@ -269,8 +278,9 @@ static int sync_thread(void *arg) {
     lib = lib_new();
     for (int i = 0; i < files.n; i++) {
       char dir[1024];
-      build_dir(&folders, files.v[i].parent, dir, sizeof dir);
-      if (under_root(dir))
+      if (!build_dir(&folders, files.v[i].parent, g_settings.root_id, dir, sizeof dir)) continue;
+      /* config.json's root_folder is the older, name-based way to do the same */
+      if (g_settings.root_id[0] || under_root(dir))
         lib_add(lib, files.v[i].id, files.v[i].name, dir, sizes->tracks[i].size);
     }
     lib_sort(lib);
