@@ -9,8 +9,68 @@
 
 static char g_ca_path[600];
 
+#ifdef DT_APP
+/*
+ * Inside a PS5 app OpenSSL may find no source of randomness (it looks for
+ * getentropy, a sysctl and /dev/urandom, which an app's sandbox may not
+ * offer), and then every HTTPS request fails before it starts. When that
+ * happens OpenSSL is pointed at the console's own secure random generator.
+ */
+#include <openssl/err.h>
+#include <openssl/rand.h>
+
+extern int sceRandomGetRandomNumber(void *buf, size_t len) __attribute__((weak));
+
+static int sys_rand_bytes(unsigned char *buf, int num) {
+  while (num > 0) {
+    int k = num > 64 ? 64 : num; /* the system call gives at most 64 bytes */
+    if (sceRandomGetRandomNumber(buf, (size_t)k) != 0) return 0;
+    buf += k;
+    num -= k;
+  }
+  return 1;
+}
+static int  sys_rand_seed(const void *b, int n) { (void)b, (void)n; return 1; }
+static int  sys_rand_add(const void *b, int n, double e) { (void)b, (void)n, (void)e; return 1; }
+static int  sys_rand_status(void) { return 1; }
+static void sys_rand_cleanup(void) {}
+
+static void fix_randomness(void) {
+  static const RAND_METHOD method = {sys_rand_seed, sys_rand_bytes, sys_rand_cleanup,
+                                     sys_rand_add,  sys_rand_bytes, sys_rand_status};
+  if (RAND_status() == 1) {
+    log_msg("net: openssl has its own randomness");
+    return;
+  }
+  ERR_clear_error();
+  unsigned char probe[16];
+  if (!sceRandomGetRandomNumber || !sys_rand_bytes(probe, sizeof probe)) {
+    log_msg("net: openssl has no randomness and the console's generator is not available");
+    return;
+  }
+  int set = RAND_set_rand_method(&method);
+  log_msg("net: openssl had no randomness; using the console's generator (set=%d, status=%d)", set,
+          RAND_status());
+}
+
+bool http_random(unsigned char *out, size_t n) {
+  return RAND_bytes(out, (int)n) == 1;
+}
+#else
+bool http_random(unsigned char *out, size_t n) {
+  FILE *f  = fopen("/dev/urandom", "rb");
+  bool  ok = f && fread(out, 1, n, f) == n;
+  if (f) fclose(f);
+  return ok;
+}
+#endif
+
 void http_init(void) {
-  curl_global_init(CURL_GLOBAL_DEFAULT);
+  CURLcode rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+  log_msg("net: %s (init %d)", curl_version(), (int)rc);
+#ifdef DT_APP
+  fix_randomness();
+#endif
   snprintf(g_ca_path, sizeof g_ca_path, "%s/cacert.pem", g_cfg.assets_dir);
 }
 
@@ -36,7 +96,10 @@ static CURL *make(const char *url, const char *bearer, struct curl_slist **hdrs)
   curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
   curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-  curl_easy_setopt(c, CURLOPT_USERAGENT, APP_NAME "/0.1");
+  curl_easy_setopt(c, CURLOPT_USERAGENT, APP_NAME "/" APP_VERSION);
+  char *detail = calloc(1, CURL_ERROR_SIZE); /* curl's own words when a request fails */
+  curl_easy_setopt(c, CURLOPT_ERRORBUFFER, detail);
+  curl_easy_setopt(c, CURLOPT_PRIVATE, detail);
   *hdrs = NULL;
   if (bearer && *bearer) {
     char h[2300];
@@ -49,12 +112,16 @@ static CURL *make(const char *url, const char *bearer, struct curl_slist **hdrs)
 
 /* Returns the HTTP status, or -1 when the request never completed. */
 static long finish(CURL *c, struct curl_slist *hdrs, const char *what) {
-  long     code = -1;
-  CURLcode rc   = curl_easy_perform(c);
+  long     code   = -1;
+  char    *detail = NULL;
+  CURLcode rc     = curl_easy_perform(c);
+  curl_easy_getinfo(c, CURLINFO_PRIVATE, &detail);
   if (rc == CURLE_OK)
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
   else if (rc != CURLE_ABORTED_BY_CALLBACK)
-    log_msg("http: %s failed: %s", what, curl_easy_strerror(rc));
+    log_msg("http: %s failed: %s (%d) %s", what, curl_easy_strerror(rc), (int)rc,
+            detail && *detail ? detail : "");
+  free(detail);
   curl_slist_free_all(hdrs);
   curl_easy_cleanup(c);
   return code;

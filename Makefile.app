@@ -63,7 +63,7 @@ $(OUT)/obj/vendor/%.o: CFLAGS += -Wno-unreachable-code-generic-assoc
 $(OUT)/pie.elf: $(OBJS) app/symbols.map
 	$(LD) -T $(APP_KIT)/tooling/native/ps5-pie.ld --version-script app/symbols.map -e _start \
 	    $(addprefix --wrap=,$(APP_WRAP)) -o $@ \
-	    $(OBJS) --start-group $(APP_LIBS) --end-group -lSceSysmodule --as-needed $(APP_SYS) -lc
+	    $(OBJS) --start-group $(APP_LIBS) --end-group -lSceSysmodule -lSceRandom --as-needed $(APP_SYS) -lc
 
 $(APP_OUT)/eboot.bin: $(OUT)/pie.elf app/sce_sys/param.json app/sce_sys/icon0.png
 	$(APP_TOOL) link --in $< --out $(OUT)/eboot.elf --stub-dir $(PS5_SYSROOT)/lib \

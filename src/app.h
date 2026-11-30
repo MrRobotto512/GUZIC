@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.2.0"
+#define APP_VERSION "0.2.1"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -66,6 +66,7 @@ long  http_post_form(const char *url, const char *body, Buf *out);
 long  http_download(const char *url, const char *bearer, const char *path,
                     volatile int64_t *progress, volatile bool *cancel);
 char *http_escape(const char *s);                        /* malloc'd */
+bool  http_random(unsigned char *out, size_t n);         /* cryptographically strong bytes */
 void  url_decode(char *s);                               /* in place */
 
 /* ---------------------------------------------------------------- auth.c */

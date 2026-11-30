@@ -42,6 +42,7 @@ static char          g_nonce[40];
 static SDL_Thread   *g_thread;
 static volatile bool g_stop;
 static int           g_listen = -1;
+static bool          g_exchange_failed;
 
 static void lock(void) {
   if (!g_lock) g_lock = SDL_CreateMutex();
@@ -207,10 +208,8 @@ static bool local_ip(char *out, size_t n) {
 
 static void make_nonce(char *out, size_t n) {
   unsigned char raw[16];
-  FILE         *f  = fopen("/dev/urandom", "rb");
-  bool          ok = f && fread(raw, 1, sizeof raw, f) == sizeof raw;
-  if (f) fclose(f);
-  if (!ok) {
+  if (!http_random(raw, sizeof raw)) {
+    log_msg("auth: no strong randomness for the sign-in code; using a weaker one");
     srand((unsigned)time(NULL) ^ (unsigned)SDL_GetPerformanceCounter());
     for (size_t i = 0; i < sizeof raw; i++) raw[i] = (unsigned char)rand();
   }
@@ -266,8 +265,23 @@ static void handle(int fd) {
     got += (size_t)r;
     req[got] = 0;
     if (strstr(req, "\r\n\r\n")) break;
+    if ((unsigned char)req[0] < 'A') break; /* not HTTP (a TLS hello, say): don't wait for more */
   }
   req[got] = 0;
+
+  /* Browsers open spare connections and send nothing on them: say nothing
+     back, or the unasked-for reply can be shown in place of the real page. */
+  if (got == 0) return;
+
+  /* Chrome asks permission before a public page may reach a home-network
+     address (a "preflight"); the redirect page needs a yes. */
+  if (!strncmp(req, "OPTIONS ", 8)) {
+    log_msg("auth: preflight request");
+    reply(fd, "204 No Content",
+          "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET\r\n"
+          "Access-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Headers: *\r\n", "");
+    return;
+  }
 
   char *path = NULL;
   if (!strncmp(req, "GET ", 4)) {
@@ -275,9 +289,13 @@ static void handle(int fd) {
     path[strcspn(path, " \r\n")] = 0;
   }
   if (!path) {
-    page(fd, "400 Bad Request", "Bad request", "");
+    log_msg("auth: unexpected request (%zu bytes, starts %02x %02x %02x %02x)", got,
+            (unsigned char)req[0], (unsigned char)req[1], (unsigned char)req[2], (unsigned char)req[3]);
+    page(fd, "400 Bad Request", "Bad request",
+         "Open the address shown on the TV with http://, not https://.");
     return;
   }
+  log_msg("auth: request for %.*s", (int)strcspn(path, "?"), path);
 
   if (!strcmp(path, "/")) {
     char hdr[1700];
@@ -304,14 +322,19 @@ static void handle(int fd) {
     } else if (!code[0] || strcmp(nonce, g_nonce) != 0) {
       page(fd, "400 Bad Request", "Sign-in link expired",
            "Scan the code on the TV again.");
+    } else if (g_exchange_failed) {
+      /* Google's code works once; a reload or a second copy of the request
+         must not look like a new failure. */
+      page(fd, "200 OK", "Sign-in failed", "Scan the code on the TV to start again.");
     } else if (exchange_code(code)) {
       page(fd, "200 OK", "Signed in", "You can go back to your PS5 now.");
       g_state = AUTH_OK;
       g_stop  = true;
     } else {
-      page(fd, "500 Internal Server Error", "Sign-in failed",
-           "Google rejected the code. Check the client ID, secret and redirect "
-           "address in config.json, then scan again.");
+      g_exchange_failed = true;
+      page(fd, "200 OK", "Sign-in failed",
+           "The console could not finish signing in with Google. Its log says why. "
+           "Scan the code on the TV to try again.");
     }
     return;
   }
@@ -376,6 +399,7 @@ bool auth_start_signin(void) {
   }
 
   make_nonce(g_nonce, sizeof g_nonce);
+  g_exchange_failed = false;
   char state[160];
   snprintf(state, sizeof state, "%s:%d:%s", ip, g_cfg.port, g_nonce);
   char *id = http_escape(g_cfg.client_id), *ru = http_escape(g_cfg.redirect_uri);
