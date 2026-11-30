@@ -268,7 +268,7 @@ static int on_progress(void *user, curl_off_t dt, curl_off_t dn, curl_off_t ut, 
 /* Runs the request, following redirects. Returns the HTTP status, or -1 when
    the request never completed. */
 static long request(const char *first_url, const Request *r) {
-  char url[2048];
+  char url[8192];
   snprintf(url, sizeof url, "%s", first_url);
 
   for (int hop = 0; hop < MAX_HOPS; hop++) {

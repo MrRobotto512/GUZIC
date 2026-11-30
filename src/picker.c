@@ -51,11 +51,11 @@ static int load_thread(void *arg) {
            parent);
   char *q      = http_escape(query);
   char *fields = http_escape("nextPageToken,files(id,name)");
-  char  page[512] = "";
+  char  page[4096] = ""; /* Drive's page tokens run to several hundred characters */
   int   cap = 0;
 
   do {
-    char url[2048];
+    char url[8192];
     snprintf(url, sizeof url,
              "https://www.googleapis.com/drive/v3/files?pageSize=1000&orderBy=name&q=%s&fields=%s%s%s",
              q, fields, page[0] ? "&pageToken=" : "", page);

@@ -142,11 +142,11 @@ static bool list_drive(Nodes *folders, Nodes *files) {
   char *q = http_escape("trashed=false and (mimeType='" FOLDER_MIME
                         "' or mimeType contains 'audio/')");
   char *fields = http_escape("nextPageToken,files(id,name,mimeType,parents,size)");
-  char  page[512] = "";
+  char  page[4096] = ""; /* Drive's page tokens run to several hundred characters */
   bool  ok = true;
 
   do {
-    char url[2048];
+    char url[8192];
     snprintf(url, sizeof url, FILES_URL "?pageSize=1000&q=%s&fields=%s%s%s", q, fields,
              page[0] ? "&pageToken=" : "", page);
     Buf  reply;
