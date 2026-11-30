@@ -154,6 +154,7 @@ void settings_load(void) {
   g_settings.visualizer = get_int(root, "visualizer", 0);
   g_settings.theme      = get_int(root, "theme", 0);
   g_settings.viz_full   = get_int(root, "viz_full", 0) != 0;
+  g_settings.online_lyrics = get_int(root, "online_lyrics", 0) != 0;
   if (g_settings.visualizer < 0 || g_settings.visualizer >= VIZ_COUNT) g_settings.visualizer = 0;
   if (g_settings.theme < 0) g_settings.theme = 0;
   cJSON_Delete(root);
@@ -171,6 +172,7 @@ bool settings_save(void) {
   cJSON_AddNumberToObject(root, "visualizer", g_settings.visualizer);
   cJSON_AddNumberToObject(root, "theme", g_settings.theme);
   cJSON_AddNumberToObject(root, "viz_full", g_settings.viz_full ? 1 : 0);
+  cJSON_AddNumberToObject(root, "online_lyrics", g_settings.online_lyrics ? 1 : 0);
   char *text = cJSON_PrintUnformatted(root);
   data_path(path, sizeof path, "settings.json");
   bool ok = text && write_file(path, text);

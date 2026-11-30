@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.3.1"
+#define APP_VERSION "0.4.0"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -25,7 +25,7 @@ typedef struct {
 extern Config g_cfg;
 
 enum { SOURCE_DRIVE, SOURCE_LOCAL };
-enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_PLASMA, VIZ_COUNT };
+enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_WARP, VIZ_RADIAL, VIZ_LYRICS, VIZ_COUNT };
 
 /* Choices made on screen, kept in <data>/settings.json. */
 typedef struct {
@@ -36,6 +36,7 @@ typedef struct {
   char local_path[512];  /* music folder on this device; "" = not picked */
   int  visualizer;       /* VIZ_* */
   bool viz_full;         /* the visualizer fills the screen */
+  bool online_lyrics;    /* may ask lrclib.net for lyrics (sends title, artist, album) */
   int  theme;            /* index into the UI's theme table */
 } Settings;
 
@@ -88,11 +89,13 @@ void        auth_signout(void);
 
 typedef struct {
   char title[256], artist[256], album[256];
+  char performer[256]; /* the track's own artist, where artist is the album's */
   int  track, disc;
 } Tags;
 
 bool tags_read(const char *path, Tags *out);  /* ID3v2/ID3v1 or FLAC comments */
 bool tags_read_art(const char *path, unsigned char **data, size_t *len); /* malloc'd image file */
+char *tags_read_lyrics(const char *path);    /* malloc'd text stored in the file, or NULL */
 
 /* ------------------------------------------------------------- library.c */
 
@@ -193,6 +196,30 @@ void viz_update(void);                /* call once per frame */
 const float *viz_bands(void);         /* VIZ_BANDS levels, 0..1 */
 const float *viz_peaks(void);         /* falling peak caps, 0..1 */
 const float *viz_wave(int *count);    /* recent waveform, -1..1 */
+
+/* ---------------------------------------------------------------- warp.c */
+
+const uint32_t *warp_render(int w, int h, const unsigned char a[3], const unsigned char b[3]);
+const char     *warp_preset_name(void);
+void            warp_next_preset(void);
+
+/* -------------------------------------------------------------- lyrics.c */
+
+enum { LYRICS_NONE, LYRICS_LOADING, LYRICS_READY, LYRICS_MISSING };
+
+typedef struct {
+  double t;    /* seconds into the song, or -1 when the lyrics are not timed */
+  char  *text;
+} LyricLine;
+
+void             lyrics_request(const char *path, const char *title, const char *artist,
+                                const char *album, double dur); /* call every frame it is shown */
+int              lyrics_state(void);
+int              lyrics_count(void);
+const LyricLine *lyrics_line(int i);
+bool             lyrics_synced(void);
+const char      *lyrics_source(void);
+void             lyrics_shutdown(void);
 
 /* -------------------------------------------------------------- update.c */
 

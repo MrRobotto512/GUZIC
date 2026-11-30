@@ -19,6 +19,8 @@
 typedef struct {
   Tags           *tags;      /* may be NULL when only art is wanted */
   bool            want_art;
+  bool            want_lyrics;
+  char           *lyrics;
   unsigned char  *art;
   size_t          art_len;
   bool            art_is_front;
@@ -114,6 +116,34 @@ static void keep_art(Parse *ps, const unsigned char *data, size_t len, bool fron
 static void id3_frame(Parse *ps, const char *id, const unsigned char *p, size_t len, bool v22) {
   if (len < 2) return;
   Tags *t = ps->tags;
+
+  if (t && !strcmp(id, v22 ? "TP1" : "TPE1")) { /* the performer; also the artist unless an album artist is set */
+    char tmp[256];
+    id3_text(p[0], p + 1, len - 1, tmp, sizeof tmp);
+    if (tmp[0]) {
+      snprintf(t->performer, sizeof t->performer, "%s", tmp);
+      if (!t->artist[0]) snprintf(t->artist, sizeof t->artist, "%s", tmp);
+    }
+    return;
+  }
+  if (ps->want_lyrics && !ps->lyrics && !strcmp(id, v22 ? "ULT" : "USLT") && len > 5) {
+    /* encoding, three-letter language, a description, then the words */
+    int    enc = p[0];
+    size_t i   = 4;
+    if (enc == 1 || enc == 2) {
+      while (i + 1 < len && (p[i] || p[i + 1])) i += 2;
+      i += 2;
+    } else {
+      while (i < len && p[i]) i++;
+      i++;
+    }
+    if (i < len) {
+      size_t room = (len - i) * 3 + 8;
+      ps->lyrics  = malloc(room);
+      if (ps->lyrics) id3_text(enc, p + i, len - i, ps->lyrics, room);
+    }
+    return;
+  }
   char *dst = NULL;
   char  num[32];
   int  *num_dst = NULL;
@@ -122,7 +152,6 @@ static void id3_frame(Parse *ps, const char *id, const unsigned char *p, size_t 
     if (!strcmp(id, v22 ? "TT2" : "TIT2")) dst = t->title;
     else if (!strcmp(id, v22 ? "TAL" : "TALB")) dst = t->album;
     else if (!strcmp(id, v22 ? "TP2" : "TPE2")) dst = t->artist; /* album artist wins */
-    else if (!strcmp(id, v22 ? "TP1" : "TPE1")) dst = t->artist[0] ? NULL : t->artist;
     else if (!strcmp(id, v22 ? "TRK" : "TRCK")) num_dst = &t->track;
     else if (!strcmp(id, v22 ? "TPA" : "TPOS")) num_dst = &t->disc;
   }
@@ -231,6 +260,7 @@ static void vorbis_comment(Tags *t, const char *kv, size_t len) {
   else if (!strcasecmp(key, "ALBUMARTIST") || !strcasecmp(key, "ALBUM ARTIST"))
     snprintf(t->artist, sizeof t->artist, "%s", val);
   else if (!strcasecmp(key, "ARTIST")) {
+    snprintf(t->performer, sizeof t->performer, "%s", val);
     if (!t->artist[0]) snprintf(t->artist, sizeof t->artist, "%s", val);
   } else if (!strcasecmp(key, "TRACKNUMBER")) t->track = atoi(val);
   else if (!strcasecmp(key, "DISCNUMBER")) t->disc = atoi(val);
@@ -250,7 +280,7 @@ static bool parse_flac(FILE *f, Parse *ps) {
     last          = h[0] & 0x80;
     int      type = h[0] & 0x7f;
     uint32_t len  = (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
-    bool     want = (type == 4 && ps->tags) || (type == 6 && ps->want_art);
+    bool     want = (type == 4 && (ps->tags || ps->want_lyrics)) || (type == 6 && ps->want_art);
     if (!want || len > MAX_TAG) {
       if (fseek(f, (long)len, SEEK_CUR) != 0) break;
       continue;
@@ -270,13 +300,31 @@ static bool parse_flac(FILE *f, Parse *ps) {
           uint32_t clen = le32(b + pos);
           pos += 4;
           if (clen > len - pos) break;
+          const char *kv = (const char *)b + pos;
+          if (ps->want_lyrics && !ps->lyrics) {
+            size_t skip = !strncasecmp(kv, "LYRICS=", clen < 7 ? clen : 7) && clen > 7 ? 7
+                          : !strncasecmp(kv, "UNSYNCEDLYRICS=", clen < 15 ? clen : 15) && clen > 15 ? 15
+                          : !strncasecmp(kv, "SYNCEDLYRICS=", clen < 13 ? clen : 13) && clen > 13 ? 13 : 0;
+            if (skip) {
+              ps->lyrics = malloc(clen - skip + 1);
+              if (ps->lyrics) {
+                memcpy(ps->lyrics, kv + skip, clen - skip);
+                ps->lyrics[clen - skip] = 0;
+              }
+            }
+          }
+          if (!ps->tags) {
+            pos += clen;
+            continue;
+          }
           vorbis_comment(ps->tags, (const char *)b + pos, clen);
           if (clen > 12 && (!strncasecmp((const char *)b + pos, "ALBUMARTIST=", 12)))
             snprintf(album_artist, sizeof album_artist, "%.*s", (int)(clen - 12 > 255 ? 255 : clen - 12),
                      (const char *)b + pos + 12);
           pos += clen;
         }
-        if (album_artist[0]) snprintf(ps->tags->artist, sizeof ps->tags->artist, "%s", album_artist);
+        if (album_artist[0] && ps->tags)
+          snprintf(ps->tags->artist, sizeof ps->tags->artist, "%s", album_artist);
       }
     } else if (type == 6 && len >= 32) {
       uint32_t pos   = 0;
@@ -324,6 +372,12 @@ bool tags_read(const char *path, Tags *out) {
   memset(out, 0, sizeof *out);
   Parse ps = {.tags = out};
   return parse(path, &ps);
+}
+
+char *tags_read_lyrics(const char *path) {
+  Parse ps = {.want_lyrics = true};
+  parse(path, &ps);
+  return ps.lyrics;
 }
 
 bool tags_read_art(const char *path, unsigned char **data, size_t *len) {

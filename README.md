@@ -9,9 +9,15 @@ Linux, which is where most development and testing happens.
 
 - **Collection**: artists, albums and songs side by side, built from the
   files' tags (ID3v2/ID3v1 and FLAC comments) with embedded cover art.
-- **Now playing**: a Zune-style screen (drifting wall of album covers and the
-  artist's name in very large type) or a Winamp-style spectrum analyser with
-  an oscilloscope.
+- **Now playing**: seven visualizers, each framed with the track details or
+  filling the screen: a Zune-style drifting wall of album covers; Winamp-style
+  spectrum, oscilloscope and fire; "warp", a feedback visualizer in the
+  spirit of MilkDrop with its own presets that change with the music; a
+  radial spectrum around the album cover; and the song's lyrics, scrolling in
+  time.
+- **Lyrics**: from a `.lrc` file beside the song, from the song file itself,
+  or, if switched on in settings, from [LRCLIB](https://lrclib.net), which is
+  sent the song's title, artist, album and length.
 - **Music source**: a Google Drive folder, downloaded once and kept in sync,
   or a folder on the console that is played in place.
 - **Themes**: pink-to-orange by default, with more in settings.
@@ -75,8 +81,8 @@ logs in that folder too.
 | Options | Settings |
 | Touchpad | Next visualizer |
 
-On the now playing screen, left and right seek 10 seconds and up and down
-change the visualizer. In the folder picker, Triangle chooses the folder.
+On the now playing screen, left and right seek 10 seconds, up and down change
+the visualizer, and Cross switches it between framed and full screen. In the folder picker, Triangle chooses the folder.
 
 On Linux: arrows, Enter, Backspace, Space, `R`, `[` `]`, Tab, `O`, `V`, Esc.
 

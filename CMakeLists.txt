@@ -21,6 +21,8 @@ add_executable(guzic
     src/viz.c
     src/art.c
     src/update.c
+    src/warp.c
+    src/lyrics.c
     src/dr_impl.c
     vendor/cJSON.c
     vendor/qrcodegen.c
@@ -30,6 +32,6 @@ target_include_directories(guzic PRIVATE src vendor)
 target_compile_definitions(guzic PRIVATE _GNU_SOURCE)
 set_source_files_properties(src/main.c src/util.c src/http.c src/auth.c
                             src/library.c src/sync.c src/player.c src/picker.c
-                            src/tags.c src/viz.c src/update.c
+                            src/tags.c src/viz.c src/update.c src/warp.c src/lyrics.c
                             PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
 target_link_libraries(guzic PRIVATE PkgConfig::DEPS m)

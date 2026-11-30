@@ -703,7 +703,7 @@ static void collection_play(void) {
 /* ------------------------------------------------------------- now playing */
 
 static const char *const g_viz_names[VIZ_COUNT] = {"zune", "winamp spectrum", "winamp oscilloscope",
-                                                   "winamp fire", "winamp plasma"};
+                                                   "winamp fire", "warp",  "radial", "lyrics"};
 
 static void draw_progress(const PlayerInfo *pi, int x, int y, int w, SDL_Color fg, SDL_Color dim) {
   char pos[32], dur[32];
@@ -871,68 +871,57 @@ static void viz_fire(void) {
   }
 }
 
-/* The waveform drawn into a small picture that is fed back into itself,
-   slightly enlarged, turned and faded, so it leaves swirling trails. The
-   picture is as wide as it ever needs to be; its height follows the shape of
-   the display (a strip when framed, the screen's shape when full). */
-#define PL_W 352
-#define PL_MAX_H 198
-
-static void viz_plasma(void) {
-  static uint32_t     bufs[2][PL_W * PL_MAX_H];
-  static int          cur, last_h;
+/* The MilkDrop-style engine (warp.c) draws into a small picture, which is
+   stretched over the display. Its height follows the display's shape. */
+static void viz_warp(void) {
   static SDL_Texture *tex;
-  static float        t;
-  if (!tex) {
-    tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, PL_W, PL_MAX_H);
+  static int          tw, th;
+  int                 w = 480, h = w * g_ph / g_pw;
+  if (h > 270) h = 270;
+  if (h < 64) h = 64;
+  if (!tex || tw != w || th != h) {
+    if (tex) SDL_DestroyTexture(tex);
+    tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
     if (!tex) return;
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+    tw = w, th = h;
   }
-  int ph = PL_W * g_ph / g_pw;
-  if (ph > PL_MAX_H) ph = PL_MAX_H;
-  if (ph < 16) ph = 16;
-  if (ph != last_h) {
-    memset(bufs, 0, sizeof bufs);
-    last_h = ph;
-  }
+  const unsigned char a[3] = {T()->a.r, T()->a.g, T()->a.b}, b[3] = {T()->b.r, T()->b.g, T()->b.b};
+  const uint32_t     *px = warp_render(w, h, a, b);
+  if (!px) return;
+  SDL_UpdateTexture(tex, NULL, px, w * (int)sizeof(uint32_t));
+  SDL_Rect to = {g_px, g_py, g_pw, g_ph};
+  SDL_RenderCopy(g_ren, tex, NULL, &to);
+}
+
+/* The spectrum as spokes around the album cover, which swells with the bass. */
+static void viz_radial(const PlayerInfo *pi, const char *key) {
   const float *band = viz_bands();
   float        bass = 0;
   for (int k = 0; k < 6; k++) bass += band[k];
   bass /= 6.0f;
-  t += 0.016f;
-
-  uint32_t *src = bufs[cur], *dst = bufs[cur ^ 1];
-  float     zoom = 0.985f - bass * 0.035f, ang = 0.02f * sinf(t * 0.4f);
-  float     ca = cosf(ang) * zoom, sa = sinf(ang) * zoom;
-  float     cx = PL_W / 2.0f, cy = (float)ph / 2.0f;
-  for (int y = 0; y < ph; y++)
-    for (int x = 0; x < PL_W; x++) {
-      float dx = (float)x - cx, dy = (float)y - cy;
-      int   sx = (int)(cx + dx * ca - dy * sa + 0.5f), sy = (int)(cy + dx * sa + dy * ca + 0.5f);
-      uint32_t p = sx >= 0 && sx < PL_W && sy >= 0 && sy < ph ? src[sy * PL_W + sx] : 0;
-      /* fade each colour by about 6 % */
-      uint32_t r = (p >> 16 & 255) * 240 >> 8, g = (p >> 8 & 255) * 240 >> 8, b = (p & 255) * 240 >> 8;
-      dst[y * PL_W + x] = 0xFF000000u | r << 16 | g << 8 | b;
+  static float turn;
+  turn += 0.0015f;
+  float cx = (float)g_px + (float)g_pw / 2, cy = (float)g_py + (float)g_ph / 2;
+  float r0 = (float)g_ph * 0.23f * (1.0f + bass * 0.10f), reach = (float)g_ph * 0.24f;
+  const int spokes = VIZ_BANDS * 2;
+  SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+  for (int k = 0; k < spokes; k++) {
+    int       bi = k < VIZ_BANDS ? k : spokes - 1 - k; /* mirrored, so the ring closes */
+    float     ang = (float)k / (float)spokes * 6.2832f + turn - 1.5708f;
+    float     ca = cosf(ang), sa = sinf(ang);
+    float     r1 = r0 + 6 + band[bi] * reach;
+    SDL_Color c = mix(T()->a, T()->b, (float)bi / (VIZ_BANDS - 1));
+    SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, 255);
+    int thick = g_ph > 600 ? 4 : 2;
+    for (float t = (float)-thick; t <= (float)thick; t += 0.5f) { /* lines side by side make a bar */
+      float ox = -sa * t, oy = ca * t;
+      SDL_RenderDrawLine(g_ren, (int)(cx + ca * (r0 + 6) + ox), (int)(cy + sa * (r0 + 6) + oy),
+                         (int)(cx + ca * r1 + ox), (int)(cy + sa * r1 + oy));
     }
-
-  /* the new waveform, in a colour that drifts between the theme's two */
-  int          n;
-  const float *wave = viz_wave(&n);
-  SDL_Color    c = mix(T()->a, T()->b, 0.5f + 0.5f * sinf(t * 0.7f));
-  uint32_t     ink = 0xFF000000u | (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b;
-  int          py = ph / 2;
-  for (int x = 0; x < PL_W; x++) {
-    float v = wave[x * (n - 1) / (PL_W - 1)];
-    int   y = ph / 2 + (int)((v < -1 ? -1 : v > 1 ? 1 : v) * ((float)ph * 0.42f));
-    int   lo = y < py ? y : py, hi = y < py ? py : y;
-    for (int yy = lo; yy <= hi; yy++)
-      if (yy >= 0 && yy < ph) dst[yy * PL_W + x] = ink;
-    py = y;
   }
-  cur ^= 1;
-  SDL_UpdateTexture(tex, NULL, dst, PL_W * (int)sizeof(uint32_t));
-  SDL_Rect from = {0, 0, PL_W, ph}, to = {g_px, g_py, g_pw, g_ph};
-  SDL_RenderCopy(g_ren, tex, &from, &to);
+  int side = (int)(r0 * 1.36f);
+  draw_art(key, pi->path, pi->album, (int)cx - side / 2, (int)cy - side / 2, side);
 }
 
 static void draw_playing_winamp(const PlayerInfo *pi, const char *key) {
@@ -948,7 +937,8 @@ static void draw_playing_winamp(const PlayerInfo *pi, const char *key) {
   switch (g_settings.visualizer) {
   case VIZ_SCOPE:  viz_scope(); break;
   case VIZ_FIRE:   viz_fire(); break;
-  case VIZ_PLASMA: viz_plasma(); break;
+  case VIZ_WARP:   viz_warp(); break;
+  case VIZ_RADIAL: viz_radial(pi, key); break;
   default:         viz_spectrum(); break;
   }
   if (full) return;
@@ -1002,6 +992,149 @@ static void draw_caption(const PlayerInfo *pi, const char *key) {
   text_a(font(REGULAR, 22), (SDL_Color){170, 174, 184, 255}, W - MARGIN - hw, H - 60, 0, hint, alpha);
 }
 
+/* ---- lyrics: the words of the song, scrolling in time with it ---- */
+
+#define LYR_ROWS 2400
+#define LYR_LINE_H 86
+
+static char *g_row_text[LYR_ROWS];
+static int   g_row_line[LYR_ROWS], g_row_count;
+
+static void lyric_row(const char *text, size_t len, int line) {
+  if (g_row_count == LYR_ROWS) return;
+  char *t = malloc(len + 1);
+  memcpy(t, text, len);
+  t[len] = 0;
+  g_row_text[g_row_count]   = t;
+  g_row_line[g_row_count++] = line;
+}
+
+/* Breaks every lyric line into rows that fit the screen. */
+static void lyric_rows(TTF_Font *f, int max_w) {
+  for (int i = 0; i < g_row_count; i++) free(g_row_text[i]);
+  g_row_count = 0;
+  for (int l = 0; l < lyrics_count(); l++) {
+    const char *text = lyrics_line(l)->text;
+    if (!*text) {
+      lyric_row(lyrics_synced() ? "\xC2\xB7  \xC2\xB7  \xC2\xB7" : "", lyrics_synced() ? 8 : 0, l);
+      continue;
+    }
+    const char *start = text;
+    while (*start) {
+      /* take as many words as fit */
+      const char *end = start, *fit = NULL;
+      char        probe[1024];
+      for (;;) {
+        const char *next = end + strcspn(end, " ");
+        size_t      n    = (size_t)(next - start);
+        if (n >= sizeof probe) n = sizeof probe - 1;
+        memcpy(probe, start, n);
+        probe[n] = 0;
+        if (text_width(f, probe) > max_w && fit) break;
+        fit = next;
+        if (!*next) break;
+        end = next + 1;
+      }
+      lyric_row(start, (size_t)(fit - start), l);
+      start = fit;
+      while (*start == ' ') start++;
+    }
+  }
+}
+
+static void draw_playing_lyrics(const PlayerInfo *pi, const char *key) {
+  /* the cover, enlarged and darkened, drawn once per song */
+  static SDL_Texture *bg;
+  static char         bg_key[24];
+  static bool         bg_has_art;
+  static Uint32       bg_time;
+  if (!bg) bg = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, W, H);
+  if (bg && (strcmp(bg_key, key) || (!bg_has_art && SDL_GetTicks() - bg_time > 1500))) {
+    SDL_Texture *art = art_get(key, pi->path);
+    if (SDL_SetRenderTarget(g_ren, bg) == 0) {
+      fill(0, 0, W, H, T()->bg);
+      if (art) {
+        SDL_Rect dst = {0, (H - W) / 2, W, W};
+        SDL_SetTextureAlphaMod(art, 255);
+        SDL_RenderCopy(g_ren, art, NULL, &dst);
+      }
+      SDL_Color veil = T()->bg;
+      veil.a = 222;
+      fill(0, 0, W, H, veil);
+      SDL_SetRenderTarget(g_ren, NULL);
+    }
+    snprintf(bg_key, sizeof bg_key, "%s", key);
+    bg_has_art = art != NULL;
+    bg_time    = SDL_GetTicks();
+  }
+  if (bg) {
+    SDL_SetTextureBlendMode(bg, SDL_BLENDMODE_NONE);
+    SDL_RenderCopy(g_ren, bg, NULL, NULL);
+  }
+
+  bool full   = g_settings.viz_full;
+  int  bottom = full ? H - 40 : BAR_TOP - 20, centre = full ? H / 2 - 30 : (BAR_TOP - 20) / 2 + 20;
+  lyrics_request(pi->path, pi->title, pi->artist, pi->album, pi->dur);
+
+  if (lyrics_state() != LYRICS_READY) {
+    const char *msg = lyrics_state() == LYRICS_MISSING ? "no lyrics found for this song" : "looking for lyrics...";
+    text_center(font(LIGHT, 52), T()->dim, centre - 40, msg);
+    if (lyrics_state() == LYRICS_MISSING && !g_settings.online_lyrics)
+      text_center(font(LIGHT, 28), T()->dim, centre + 50,
+                  "online lyrics are off. turn them on in settings to look songs up on lrclib.net.");
+  } else {
+    TTF_Font *f = font(REGULAR, 52);
+    /* rebuild the rows when the lyrics change */
+    static const LyricLine *shown;
+    static int              shown_count;
+    static float            scroll;
+    bool                    fresh = shown != lyrics_line(0) || shown_count != lyrics_count();
+    if (fresh) {
+      shown       = lyrics_line(0);
+      shown_count = lyrics_count();
+      lyric_rows(f, W - 360);
+    }
+
+    int   current = -1; /* the lyric line being sung */
+    float target;
+    if (lyrics_synced()) {
+      for (int l = 0; l < lyrics_count() && lyrics_line(l)->t <= pi->pos + 0.25; l++) current = l;
+      int first = -1, last = -1;
+      for (int r = 0; r < g_row_count; r++)
+        if (g_row_line[r] == current) {
+          if (first < 0) first = r;
+          last = r;
+        }
+      target = first < 0 ? -1.0f : ((float)first + (float)last) / 2.0f;
+    } else {
+      target = pi->dur > 0 ? (float)(pi->pos / pi->dur) * (float)(g_row_count - 1) : 0;
+    }
+    if (fresh) scroll = target;
+    scroll += (target - scroll) * 0.09f; /* ease toward the line being sung */
+
+    for (int r = 0; r < g_row_count; r++) {
+      float y = (float)centre + ((float)r - scroll) * LYR_LINE_H;
+      if (y < 110 || y > (float)(bottom - LYR_LINE_H)) continue;
+      float dist = (float)r - scroll;
+      if (dist < 0) dist = -dist;
+      bool  now   = lyrics_synced() && g_row_line[r] == current;
+      int   alpha = now ? 255 : (int)(lyrics_synced() ? 150 : 235) - (int)(dist * 26);
+      if (alpha < 28) alpha = 28;
+      int w = text_width(f, g_row_text[r]);
+      text_a(f, now ? T()->text : mix(T()->dim, T()->text, 0.45f), (W - w) / 2, (int)y, 0, g_row_text[r],
+             (Uint8)alpha);
+      if (now) grad((W - w) / 2, (int)y + 74, w, 3);
+    }
+    text_right(font(LIGHT, 20), T()->dim, W - MARGIN, 40, lyrics_source());
+  }
+
+  if (!full) {
+    char hint[200];
+    snprintf(hint, sizeof hint, "visualizer: lyrics (up / down)     Cross: full screen     Circle: back");
+    draw_playbar(hint);
+  }
+}
+
 static void draw_playing(void) {
   PlayerInfo pi;
   player_info(&pi);
@@ -1015,16 +1148,22 @@ static void draw_playing(void) {
   album_key(pi.artist, pi.album, key, sizeof key);
   if (g_settings.visualizer == VIZ_ZUNE)
     draw_playing_zune(&pi, key);
+  else if (g_settings.visualizer == VIZ_LYRICS)
+    draw_playing_lyrics(&pi, key);
   else
     draw_playing_winamp(&pi, key);
 
   if (g_settings.viz_full) {
     draw_caption(&pi, key);
-  } else {
+  } else if (g_settings.visualizer != VIZ_LYRICS) { /* lyrics draws the usual bar instead */
     char hint[200];
+    char name[80];
+    if (g_settings.visualizer == VIZ_WARP)
+      snprintf(name, sizeof name, "warp \xC2\xB7 %s", warp_preset_name());
+    else
+      snprintf(name, sizeof name, "%s", g_viz_names[g_settings.visualizer]);
     snprintf(hint, sizeof hint,
-             "visualizer: %s (up / down)     Cross: full screen     left / right: seek     Circle: back",
-             g_viz_names[g_settings.visualizer]);
+             "visualizer: %s (up / down)     Cross: full screen     left / right: seek     Circle: back", name);
     text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
     if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
   }
@@ -1033,7 +1172,7 @@ static void draw_playing(void) {
 
 /* ---------------------------------------------------------------- settings */
 
-enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VIZ, SET_THEME, SET_ART, SET_UPDATE, SET_SIGNOUT, SET_COUNT };
+enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VIZ, SET_LYRICS, SET_THEME, SET_ART, SET_UPDATE, SET_SIGNOUT, SET_COUNT };
 
 static void draw_settings(void) {
   draw_pivots();
@@ -1064,6 +1203,11 @@ static void draw_settings(void) {
       snprintf(value, sizeof value, "%s", g_viz_names[g_settings.visualizer]);
       hint = "shown on the now playing screen";
       break;
+    case SET_LYRICS:
+      label = "online lyrics";
+      snprintf(value, sizeof value, "%s", g_settings.online_lyrics ? "on, from lrclib.net" : "off");
+      hint = "sends the title, artist and album of songs to lrclib.net to find their words";
+      break;
     case SET_THEME:
       label = "theme";
       snprintf(value, sizeof value, "%s", T()->name);
@@ -1087,12 +1231,12 @@ static void draw_settings(void) {
       hint = "press to sign out";
       break;
     }
-    int  y   = LIST_TOP + i * 76;
+    int  y   = LIST_TOP - 6 + i * 68;
     bool sel = i == g_set_sel;
-    if (sel) grad(MARGIN - 14, y, 8, 66);
-    text(font(sel ? REGULAR : LIGHT, 38), T()->text, MARGIN + 14, y, 560, label);
-    text(font(REGULAR, 30), sel ? T()->a : T()->dim, 700, y + 6, W - MARGIN - 700, value);
-    if (sel) text(font(LIGHT, 22), T()->dim, 700, y + 46, W - MARGIN - 700, hint);
+    if (sel) grad(MARGIN - 14, y, 8, 62);
+    text(font(sel ? REGULAR : LIGHT, 36), T()->text, MARGIN + 14, y, 560, label);
+    text(font(REGULAR, 28), sel ? T()->a : T()->dim, 700, y + 4, W - MARGIN - 700, value);
+    if (sel) text(font(LIGHT, 20), T()->dim, 700, y + 40, W - MARGIN - 700, hint);
   }
   char about[200];
   snprintf(about, sizeof about, APP_NAME " " APP_VERSION "     %d artists   %d albums   %d songs",
@@ -1123,6 +1267,10 @@ static void settings_activate(void) {
     break;
   case SET_VIZ:
     g_settings.visualizer = (g_settings.visualizer + 1) % VIZ_COUNT;
+    settings_save();
+    break;
+  case SET_LYRICS:
+    g_settings.online_lyrics = !g_settings.online_lyrics;
     settings_save();
     break;
   case SET_THEME:
@@ -1651,6 +1799,7 @@ int main(int argc, char *argv[]) {
   log_msg("shutting down");
   auth_stop();
   picker_close();
+  lyrics_shutdown();
   update_shutdown();
   sync_stop();
   player_shutdown();
