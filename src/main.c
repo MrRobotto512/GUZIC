@@ -1,6 +1,7 @@
 #define SDL_MAIN_HANDLED
 #include "app.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -521,9 +522,19 @@ static TTF_Font *load_font(const char *file, int size) {
 }
 
 int main(int argc, char *argv[]) {
+#ifdef DT_APP
+  /* As its own app: read-only files come from the app's folder (/app0), and
+     everything writable lives beside the config in /data/homebrew. */
+  const char *config_path = "/data/homebrew/DriveTunes/config.json";
+  snprintf(g_cfg.assets_dir, sizeof g_cfg.assets_dir, "/app0/assets");
+  snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "/data/homebrew/DriveTunes/data");
+  make_dir("/data/homebrew/DriveTunes");
+  argc = 1; /* the system's launch arguments are not ours */
+#else
   const char *config_path = "config.json";
   snprintf(g_cfg.assets_dir, sizeof g_cfg.assets_dir, "assets");
   snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "data");
+#endif
   bool        windowed = false;
   const char *selftest = NULL; /* developer aid: drive the UI, save a BMP, exit */
 
@@ -546,6 +557,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  signal(SIGPIPE, SIG_IGN); /* a launcher relaying our output may hang up */
   make_dir(g_cfg.data_dir);
   log_open();
   log_msg(APP_NAME " starting (assets=%s data=%s)", g_cfg.assets_dir, g_cfg.data_dir);
