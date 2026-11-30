@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+  <!-- Backdrop shown behind the tile and while the app starts -->
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="96" y1="96" x2="416" y2="416">
+      <stop offset="0" stop-color="#EC1F8F"/>
+      <stop offset="1" stop-color="#F7941D"/>
+    </linearGradient>
+    <radialGradient id="pink" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#EC1F8F" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#EC1F8F" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orange" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#F7941D" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#F7941D" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="#0C0C0E"/>
+  <ellipse cx="380" cy="160" rx="900" ry="620" fill="url(#pink)"/>
+  <ellipse cx="1650" cy="1010" rx="950" ry="640" fill="url(#orange)"/>
+  <g transform="translate(610 540) scale(0.62) translate(-256 -256)">
+    <g fill="none" stroke="url(#g)" stroke-width="60" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M369.1 142.9 A160 160 0 1 0 416 256 H344"/>
+    </g>
+    <path d="M200 186 L320 256 L200 326 Z" fill="url(#g)" stroke="url(#g)" stroke-width="24" stroke-linejoin="round"/>
+  </g>
+  <text x="820" y="612" font-family="Noto Sans" font-weight="300" font-size="210" fill="#F0F0F4">GuZic</text>
+</svg>

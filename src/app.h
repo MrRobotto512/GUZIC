@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.4.0"
+#define APP_VERSION "0.5.0"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -25,7 +25,7 @@ typedef struct {
 extern Config g_cfg;
 
 enum { SOURCE_DRIVE, SOURCE_LOCAL };
-enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_WARP, VIZ_RADIAL, VIZ_LYRICS, VIZ_COUNT };
+enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_WARP, VIZ_RADIAL, VIZ_LYRICS, VIZ_MILK, VIZ_COUNT };
 
 /* Choices made on screen, kept in <data>/settings.json. */
 typedef struct {
@@ -54,6 +54,21 @@ void  data_path(char *out, size_t n, const char *name);  /* <data_dir>/<name> */
 void  make_dir(const char *path);
 const char *file_ext(const char *name);                  /* "mp3", "flac" or "" */
 uint64_t hash_str(const char *s);                        /* FNV-1a */
+
+#ifdef DT_APP
+/* In a PS5 app the C library's opendir is refused, and the system wants a
+   large buffer when a folder is read. util.c reads folders in a way that
+   works; these names send every opendir/readdir/closedir in the app to it. */
+#include <dirent.h>
+typedef struct XDir XDir;
+XDir          *x_opendir(const char *path);
+struct dirent *x_readdir(XDir *d);
+int            x_closedir(XDir *d);
+#define DIR      XDir
+#define opendir  x_opendir
+#define readdir  x_readdir
+#define closedir x_closedir
+#endif
 
 /* ---------------------------------------------------------------- http.c */
 
@@ -202,6 +217,19 @@ const float *viz_wave(int *count);    /* recent waveform, -1..1 */
 const uint32_t *warp_render(int w, int h, const unsigned char a[3], const unsigned char b[3]);
 const char     *warp_preset_name(void);
 void            warp_next_preset(void);
+
+/* ---------------------------------------------------------------- milk.c */
+
+/* Draws a frame of the current MilkDrop preset; aspect = height / width of
+   where it will be shown. NULL when there is nothing to show. */
+const uint32_t *milk_render(float aspect, int *w, int *h);
+const char     *milk_preset_name(void);
+void            milk_next_preset(void);
+int             milk_preset_count(void);
+bool            milk_load_named(const char *name_or_path);
+void            milk_set_frame_time(double seconds);
+void            milk_benchmark(int presets, int frames); /* results go to the log */
+void            milk_shutdown(void);
 
 /* -------------------------------------------------------------- lyrics.c */
 

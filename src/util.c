@@ -184,3 +184,54 @@ bool settings_save(void) {
 bool source_ready(void) {
   return g_settings.source == SOURCE_LOCAL ? g_settings.local_path[0] != 0 : g_settings.chosen;
 }
+
+#ifdef DT_APP
+/* ------------------------------------------------- folders, in a PS5 app */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#define XDIR_BUF (256 * 1024) /* the system refuses buffers smaller than a folder's block */
+
+struct XDir {
+  int   fd, len, pos;
+  char *buf;
+};
+
+XDir *x_opendir(const char *path) {
+  int fd = open(path, O_RDONLY | O_DIRECTORY);
+  if (fd < 0) return NULL;
+  XDir *d = calloc(1, sizeof *d);
+  if (d) d->buf = malloc(XDIR_BUF);
+  if (!d || !d->buf) {
+    free(d);
+    close(fd);
+    errno = ENOMEM;
+    return NULL;
+  }
+  d->fd = fd;
+  return d;
+}
+
+struct dirent *x_readdir(XDir *d) {
+  for (;;) {
+    if (d->pos >= d->len) {
+      d->len = (int)getdents(d->fd, d->buf, XDIR_BUF);
+      d->pos = 0;
+      if (d->len <= 0) return NULL;
+    }
+    struct dirent *e = (struct dirent *)(d->buf + d->pos);
+    if (e->d_reclen == 0) return NULL;
+    d->pos += e->d_reclen;
+    if (e->d_fileno != 0) return e; /* 0 marks a deleted entry */
+  }
+}
+
+int x_closedir(XDir *d) {
+  close(d->fd);
+  free(d->buf);
+  free(d);
+  return 0;
+}
+#endif

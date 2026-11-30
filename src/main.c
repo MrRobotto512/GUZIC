@@ -703,7 +703,20 @@ static void collection_play(void) {
 /* ------------------------------------------------------------- now playing */
 
 static const char *const g_viz_names[VIZ_COUNT] = {"zune", "winamp spectrum", "winamp oscilloscope",
-                                                   "winamp fire", "warp",  "radial", "lyrics"};
+                                                   "winamp fire", "warp",  "radial", "lyrics",
+                                                   "milkdrop"};
+
+/* The visualizer's name, with the preset's where it has presets. */
+static const char *viz_label(void) {
+  static char s[140];
+  if (g_settings.visualizer == VIZ_WARP)
+    snprintf(s, sizeof s, "warp \xC2\xB7 %s", warp_preset_name());
+  else if (g_settings.visualizer == VIZ_MILK)
+    snprintf(s, sizeof s, "milkdrop \xC2\xB7 %.64s", milk_preset_name());
+  else
+    snprintf(s, sizeof s, "%s", g_viz_names[g_settings.visualizer]);
+  return s;
+}
 
 static void draw_progress(const PlayerInfo *pi, int x, int y, int w, SDL_Color fg, SDL_Color dim) {
   char pos[32], dur[32];
@@ -894,6 +907,30 @@ static void viz_warp(void) {
   SDL_RenderCopy(g_ren, tex, NULL, &to);
 }
 
+/* Real MilkDrop presets (milk.c). The engine picks the picture's size. */
+static void viz_milk(void) {
+  static SDL_Texture *tex;
+  static int          tw, th;
+  int                 w = 0, h = 0;
+  const uint32_t     *px = milk_render((float)g_ph / (float)g_pw, &w, &h);
+  if (!px) {
+    text_center(font(LIGHT, 30), T()->dim, g_py + g_ph / 2 - 20, "no MilkDrop presets could be loaded");
+    return;
+  }
+  if (!tex || tw != w || th != h) {
+    if (tex) SDL_DestroyTexture(tex);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1"); /* smooth when stretched */
+    tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    if (!tex) return;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+    tw = w, th = h;
+  }
+  SDL_UpdateTexture(tex, NULL, px, w * (int)sizeof(uint32_t));
+  SDL_Rect to = {g_px, g_py, g_pw, g_ph};
+  SDL_RenderCopy(g_ren, tex, NULL, &to);
+}
+
 /* The spectrum as spokes around the album cover, which swells with the bass. */
 static void viz_radial(const PlayerInfo *pi, const char *key) {
   const float *band = viz_bands();
@@ -938,6 +975,7 @@ static void draw_playing_winamp(const PlayerInfo *pi, const char *key) {
   case VIZ_SCOPE:  viz_scope(); break;
   case VIZ_FIRE:   viz_fire(); break;
   case VIZ_WARP:   viz_warp(); break;
+  case VIZ_MILK:   viz_milk(); break;
   case VIZ_RADIAL: viz_radial(pi, key); break;
   default:         viz_spectrum(); break;
   }
@@ -987,7 +1025,7 @@ static void draw_caption(const PlayerInfo *pi, const char *key) {
   text_a(font(LIGHT, 28), (SDL_Color){170, 174, 184, 255}, tx, H - 88, W - 2 * MARGIN - 700, sub, alpha);
   char hint[200];
   snprintf(hint, sizeof hint, "%s%s     Cross: exit full screen     up / down: style",
-           pi->paused ? "paused     " : "", g_viz_names[g_settings.visualizer]);
+           pi->paused ? "paused     " : "", viz_label());
   int hw = text_width(font(REGULAR, 22), hint);
   text_a(font(REGULAR, 22), (SDL_Color){170, 174, 184, 255}, W - MARGIN - hw, H - 60, 0, hint, alpha);
 }
@@ -1156,14 +1194,10 @@ static void draw_playing(void) {
   if (g_settings.viz_full) {
     draw_caption(&pi, key);
   } else if (g_settings.visualizer != VIZ_LYRICS) { /* lyrics draws the usual bar instead */
-    char hint[200];
-    char name[80];
-    if (g_settings.visualizer == VIZ_WARP)
-      snprintf(name, sizeof name, "warp \xC2\xB7 %s", warp_preset_name());
-    else
-      snprintf(name, sizeof name, "%s", g_viz_names[g_settings.visualizer]);
-    snprintf(hint, sizeof hint,
-             "visualizer: %s (up / down)     Cross: full screen     left / right: seek     Circle: back", name);
+    char hint[320];
+    bool presets = g_settings.visualizer == VIZ_WARP || g_settings.visualizer == VIZ_MILK;
+    snprintf(hint, sizeof hint, "visualizer: %s (up / down)     %sCross: full screen     left / right: seek     Circle: back",
+             viz_label(), presets ? "R3: next preset     " : "");
     text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
     if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
   }
@@ -1392,7 +1426,7 @@ static void draw_pick(void) {
 
 typedef enum {
   ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_PAUSE, ACT_SHUFFLE,
-  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ
+  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ, ACT_PRESET
 } Action;
 
 static Action key_action(SDL_Keycode k) {
@@ -1410,6 +1444,7 @@ static Action key_action(SDL_Keycode k) {
   case SDLK_TAB:          return ACT_PIVOT_NEXT;
   case SDLK_o:            return ACT_OPTIONS;
   case SDLK_v:            return ACT_VIZ;
+  case SDLK_n:            return ACT_PRESET;
   default:                return ACT_NONE;
   }
 }
@@ -1429,6 +1464,7 @@ static Action button_action(Uint8 b) {
   case SDL_CONTROLLER_BUTTON_START:         return ACT_OPTIONS;
   case SDL_CONTROLLER_BUTTON_TOUCHPAD:
   case SDL_CONTROLLER_BUTTON_BACK:          return ACT_VIZ;
+  case SDL_CONTROLLER_BUTTON_RIGHTSTICK:    return ACT_PRESET;
   default:                                  return ACT_NONE;
   }
 }
@@ -1487,6 +1523,10 @@ static void do_action(Action a) {
   case ACT_PIVOT_NEXT: g_pivot = (g_pivot + 1) % PIVOT_COUNT; return;
   case ACT_OPTIONS:    g_pivot = g_pivot == PIVOT_SETTINGS ? PIVOT_COLLECTION : PIVOT_SETTINGS; return;
   case ACT_VIZ:        cycle_viz(1); return;
+  case ACT_PRESET:
+    if (g_settings.visualizer == VIZ_MILK) milk_next_preset();
+    if (g_settings.visualizer == VIZ_WARP) warp_next_preset();
+    return;
   default: break;
   }
 
@@ -1553,6 +1593,7 @@ static Action script_action(char c) {
   case 'O': return ACT_OPTIONS;
   case 'T': return ACT_SHUFFLE;
   case 'V': return ACT_VIZ;
+  case 'M': return ACT_PRESET;
   default:  return ACT_NONE;
   }
 }
@@ -1641,6 +1682,18 @@ int main(int argc, char *argv[]) {
   g_was_signed = auth_state() == AUTH_OK;
   ensure_source();
   update_check(); /* quietly, so a new version can be announced */
+  {
+    /* Developer aid: a file named "milkbench" in the data folder has the
+       MilkDrop engine time a spread of presets at start-up. */
+    char  bench[600];
+    data_path(bench, sizeof bench, "milkbench");
+    char *flag = read_file(bench, NULL);
+    if (flag) {
+      free(flag);
+      remove(bench);
+      milk_benchmark(24, 90);
+    }
+  }
   bool update_told = false;
 
   bool     running    = true;
@@ -1800,6 +1853,7 @@ int main(int argc, char *argv[]) {
   auth_stop();
   picker_close();
   lyrics_shutdown();
+  milk_shutdown();
   update_shutdown();
   sync_stop();
   player_shutdown();

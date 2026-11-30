@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- GuZic mark: a G whose crossbar is a play arrow, in the default theme's pink to orange -->
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="96" y1="96" x2="416" y2="416">
+      <stop offset="0" stop-color="#EC1F8F"/>
+      <stop offset="1" stop-color="#F7941D"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#g)" stroke-width="60" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M369.1 142.9 A160 160 0 1 0 416 256 H344"/>
+  </g>
+  <path d="M200 186 L320 256 L200 326 Z" fill="url(#g)" stroke="url(#g)" stroke-width="24" stroke-linejoin="round"/>
+</svg>
