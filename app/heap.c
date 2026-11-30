@@ -1,4 +1,4 @@
-/* DriveTunes heap when it runs as its own PS5 app. Adapted from the FLEX
+/* GuZic heap when it runs as its own PS5 app. Adapted from the FLEX
  * PS5 client (github.com/MrRobotto512/FLEX, ps5-client/app/heap.c).
  *
  *
@@ -91,7 +91,7 @@ static int from_flexible(size_t *size) {
     size_t len = strlen(desc);
     snprintf(desc + len, sizeof desc - len, "; flexible memory %zu MB free", avail / MB);
     void *addr = NULL;
-    if (want < 64 * MB || sceKernelMapNamedFlexibleMemory(&addr, want, PROT_CPU_RW, 0, "DriveTunes heap") != 0) return 0;
+    if (want < 64 * MB || sceKernelMapNamedFlexibleMemory(&addr, want, PROT_CPU_RW, 0, "GuZic heap") != 0) return 0;
     base = addr;
     *size = want;
     return 1;
@@ -101,10 +101,10 @@ static void heap_init(void) {
     size_t size = 0;
     const char *from = from_direct(&size) ? "direct" : from_flexible(&size) ? "flexible" : NULL;
     size_t len = strlen(desc);
-    if (from) heap = sceLibcMspaceCreate("DriveTunes heap", base, size, 0);
+    if (from) heap = sceLibcMspaceCreate("GuZic heap", base, size, 0);
     if (heap) {
         capacity = size;
-        snprintf(desc + len, sizeof desc - len, "; DriveTunes' heap: %zu MB of %s memory", size / MB, from);
+        snprintf(desc + len, sizeof desc - len, "; GuZic's heap: %zu MB of %s memory", size / MB, from);
     } else {
         base = NULL;
         snprintf(desc + len, sizeof desc - len, "; no heap of its own (%s), using the system's",

@@ -17,12 +17,13 @@
 #include "dr_mp3.h"
 
 #define CHUNK_FRAMES 4096
+#define TAP_SIZE 4096
 
 static struct {
   SDL_AudioDeviceID dev;
   SDL_AudioSpec     spec;
 
-  char **paths, **titles;
+  char **paths, **titles, **artists, **albums;
   int    count, index;
   bool   active, paused, eof;
 
@@ -33,6 +34,9 @@ static struct {
   int              channels, rate;
   uint64_t         frames_total, frames_done;
   int16_t          buf[CHUNK_FRAMES * 8];
+
+  float tap[TAP_SIZE]; /* what is being heard, mono, for the visualizer */
+  int   tap_pos;
 } P;
 
 static void close_track(void) {
@@ -122,6 +126,27 @@ static void audio_cb(void *user, Uint8 *out, int len) {
     SDL_AudioStreamPut(P.stream, P.buf, (int)(frames * (uint64_t)P.channels * sizeof(int16_t)));
   }
   if (filled < len) memset(out + filled, P.spec.silence, (size_t)(len - filled));
+
+  /* The device was opened as 16-bit, so the output can be read directly. */
+  const int16_t *pcm    = (const int16_t *)out;
+  int            ch     = P.spec.channels;
+  int            frames = len / (int)sizeof(int16_t) / ch;
+  for (int i = 0; i < frames; i++) {
+    int sum = 0;
+    for (int c = 0; c < ch; c++) sum += pcm[i * ch + c];
+    P.tap[P.tap_pos] = (float)sum / (32768.0f * (float)ch);
+    P.tap_pos        = (P.tap_pos + 1) % TAP_SIZE;
+  }
+}
+
+int player_tap(float *out, int n) {
+  if (!P.dev || n > TAP_SIZE) return 0;
+  SDL_LockAudioDevice(P.dev);
+  int start = (P.tap_pos - n + TAP_SIZE) % TAP_SIZE;
+  for (int i = 0; i < n; i++) out[i] = P.tap[(start + i) % TAP_SIZE];
+  bool playing = P.active && !P.paused;
+  SDL_UnlockAudioDevice(P.dev);
+  return playing ? n : 0;
 }
 
 bool player_init(void) {
@@ -144,10 +169,14 @@ static void free_queue(void) {
   for (int i = 0; i < P.count; i++) {
     free(P.paths[i]);
     free(P.titles[i]);
+    free(P.artists[i]);
+    free(P.albums[i]);
   }
   free(P.paths);
   free(P.titles);
-  P.paths = P.titles = NULL;
+  free(P.artists);
+  free(P.albums);
+  P.paths = P.titles = P.artists = P.albums = NULL;
   P.count = 0;
 }
 
@@ -159,16 +188,20 @@ void player_shutdown(void) {
   free_queue();
 }
 
-void player_set_queue(char **paths, char **titles, int count, int start) {
+void player_set_queue(const QueueItem *items, int count, int start) {
   if (!P.dev || count <= 0) return;
   SDL_LockAudioDevice(P.dev);
   close_track();
   free_queue();
-  P.paths  = calloc((size_t)count, sizeof(char *));
-  P.titles = calloc((size_t)count, sizeof(char *));
+  P.paths   = calloc((size_t)count, sizeof(char *));
+  P.titles  = calloc((size_t)count, sizeof(char *));
+  P.artists = calloc((size_t)count, sizeof(char *));
+  P.albums  = calloc((size_t)count, sizeof(char *));
   for (int i = 0; i < count; i++) {
-    P.paths[i]  = strdup(paths[i]);
-    P.titles[i] = strdup(titles[i]);
+    P.paths[i]   = strdup(items[i].path);
+    P.titles[i]  = strdup(items[i].title);
+    P.artists[i] = strdup(items[i].artist);
+    P.albums[i]  = strdup(items[i].album);
   }
   P.count  = count;
   P.paused = false;
@@ -235,6 +268,9 @@ void player_info(PlayerInfo *info) {
   info->count  = P.count;
   if (P.active && P.open) {
     snprintf(info->title, sizeof info->title, "%s", P.titles[P.index]);
+    snprintf(info->artist, sizeof info->artist, "%s", P.artists[P.index]);
+    snprintf(info->album, sizeof info->album, "%s", P.albums[P.index]);
+    snprintf(info->path, sizeof info->path, "%s", P.paths[P.index]);
     info->pos = (double)P.frames_done / P.rate;
     info->dur = (double)P.frames_total / P.rate;
   }

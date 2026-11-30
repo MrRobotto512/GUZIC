@@ -1,4 +1,4 @@
-# DriveTunes as its own PS5 app, so the home-screen tile *is* DriveTunes.
+# GuZic as its own PS5 app, so the home-screen tile *is* GuZic.
 # Adapted from the FLEX PS5 client's `make app`.
 #
 #   export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
@@ -29,13 +29,13 @@ APP_OUT  := $(OUT)/$(APP_ID)
 APP_TOOL := $(APP_KIT)/build/host/ps5-native-tool
 
 SRCS := src/main.c src/util.c src/http.c src/auth.c src/library.c src/sync.c \
-        src/player.c src/picker.c src/dr_impl.c vendor/cJSON.c vendor/qrcodegen.c \
+        src/player.c src/picker.c src/tags.c src/viz.c src/art.c src/update.c src/dr_impl.c vendor/cJSON.c vendor/qrcodegen.c \
         app/start.c app/heap.c
 OBJS := $(patsubst %.c,$(OUT)/obj/%.o,$(SRCS))
 
 SDL2_CONFIG := $(PS5_PAYLOAD_SDK)/bin/prospero-sdl2-config
 
-CFLAGS += -O2 -std=gnu11 -D_GNU_SOURCE -DDT_APP -Isrc -Ivendor \
+CFLAGS += -O2 -std=gnu11 -D_GNU_SOURCE -DDT_APP -DDT_APP_ID=\"$(APP_ID)\" -Isrc -Ivendor \
           $(shell $(SDL2_CONFIG) --cflags) \
           $(shell $(PKG_CONFIG) --cflags libcurl freetype2)
 LIBS   := $(shell $(SDL2_CONFIG) --libs) -lSDL2_ttf \
@@ -74,11 +74,11 @@ $(APP_OUT)/eboot.bin: $(OUT)/pie.elf app/sce_sys/param.json app/sce_sys/icon0.pn
 	cp $(APP_KIT)/runtime/libc.prx $(APP_OUT)/sce_module/
 	sed 's/PPSA84851/$(APP_ID)/g' app/sce_sys/param.json > $(APP_OUT)/sce_sys/param.json
 	cp app/sce_sys/icon0.png $(APP_OUT)/sce_sys/
-	cp assets/DejaVuSans.ttf assets/DejaVuSans-Bold.ttf assets/cacert.pem $(APP_OUT)/assets/
+	cp assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem $(APP_OUT)/assets/
 
 deploy: all
 	cd $(APP_OUT) && for f in eboot.bin sce_module/libc.prx sce_sys/param.json sce_sys/icon0.png \
-	    assets/DejaVuSans.ttf assets/DejaVuSans-Bold.ttf assets/cacert.pem; do \
+	    assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem; do \
 	    curl -sS --ftp-create-dirs -T $$f ftp://$(PS5_HOST):$(PS5_FTP_PORT)/data/homebrew/$(APP_ID)/$$f || exit 1; \
 	done
 

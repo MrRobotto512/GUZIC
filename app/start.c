@@ -1,4 +1,4 @@
-/* Startup for DriveTunes as its own PS5 app (Makefile.app). Adapted from the
+/* Startup for GuZic as its own PS5 app (Makefile.app). Adapted from the
  * FLEX PS5 client (github.com/MrRobotto512/FLEX, ps5-client/app/start.c).
  *
  * A payload gets its start from the payload SDK's crt1.o, which expects to be
@@ -39,7 +39,7 @@ static void fini(void) {
 
 /* The payload SDK's libc.a (linked for emulated TLS and getaddrinfo) routes
  * dlopen and executable mappings through the payload loader in its crt1.o,
- * which an app doesn't have. DriveTunes loads nothing at run time and never
+ * which an app doesn't have. GuZic loads nothing at run time and never
  * maps code, so these only need to say no. */
 void *__dlopen(const char *path, int mode) {
   (void)path, (void)mode;
@@ -54,7 +54,7 @@ int __dlclose(void *handle) {
   return -1;
 }
 char *__dlerror(void) {
-  return "no dynamic loading in the DriveTunes app";
+  return "no dynamic loading in the GuZic app";
 }
 int __dladdr(const void *addr, void *info) {
   (void)addr, (void)info;
@@ -68,7 +68,7 @@ int kernel_mprotect(int pid, intptr_t addr, size_t len, int prot) {
 /* System functions the app loader leaves unbound. An app gets only some
  * system modules loaded with it; calls into one that isn't are calls to
  * address 0. SDL's PS5 port sets up the USB keyboard and the system's
- * text-input dialog, which DriveTunes doesn't use, so Makefile.app routes
+ * text-input dialog, which GuZic doesn't use, so Makefile.app routes
  * those calls here (--wrap): they go through when the loader bound the
  * function and fail politely when not. */
 #define GUARDED(X)                                                                         \
@@ -115,7 +115,7 @@ int __wrap_sceVideoOutOpen(int user, int bus, int index, const void *param) {
  * in the app's data folder instead (the previous run's stays as
  * app-log.1.txt). In an app the C library's stderr isn't file descriptor 2,
  * so the streams themselves are swapped. */
-#define APP_DIR "/data/homebrew/DriveTunes"
+#define APP_DIR "/data/homebrew/GuZic"
 #define APP_LOG APP_DIR "/app-log"
 static void capture_output(void) {
   mkdir(APP_DIR, 0777);

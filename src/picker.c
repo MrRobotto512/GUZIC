@@ -5,9 +5,12 @@
  */
 #include "app.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
 #include <SDL.h>
 
@@ -16,9 +19,11 @@
 #define MAX_DEPTH 32
 
 typedef struct {
-  char  id[64];
+  char  id[600]; /* Drive folder id, or a path on this device */
   char *name;
 } Folder;
+
+static bool g_local;
 
 static Folder        g_stack[MAX_DEPTH]; /* path from the top; [0] is My Drive */
 static int           g_depth;
@@ -34,6 +39,8 @@ static void clear_list(void) {
   g_list  = NULL;
   g_count = 0;
 }
+
+static void add_entry(int *cap, const char *id, const char *name);
 
 static int load_thread(void *arg) {
   (void)arg;
@@ -77,13 +84,7 @@ static int load_thread(void *arg) {
       const cJSON *id   = cJSON_GetObjectItemCaseSensitive(f, "id");
       const cJSON *name = cJSON_GetObjectItemCaseSensitive(f, "name");
       if (!cJSON_IsString(id) || !cJSON_IsString(name) || strlen(id->valuestring) >= 64) continue;
-      if (g_count == cap) {
-        cap    = cap ? cap * 2 : 64;
-        g_list = realloc(g_list, (size_t)cap * sizeof(Folder));
-      }
-      snprintf(g_list[g_count].id, sizeof g_list[g_count].id, "%s", id->valuestring);
-      g_list[g_count].name = strdup(name->valuestring);
-      g_count++;
+      add_entry(&cap, id->valuestring, name->valuestring);
     }
     cJSON_Delete(root);
   } while (page[0]);
@@ -94,21 +95,86 @@ static int load_thread(void *arg) {
   return 0;
 }
 
-static void start_load(void) {
-  if (g_thread) SDL_WaitThread(g_thread, NULL);
-  clear_list();
-  g_error[0] = 0;
-  g_loading  = true;
-  g_thread   = SDL_CreateThread(load_thread, "picker", NULL);
+static void add_entry(int *cap, const char *id, const char *name) {
+  if (g_count == *cap) {
+    *cap   = *cap ? *cap * 2 : 64;
+    g_list = realloc(g_list, (size_t)*cap * sizeof(Folder));
+  }
+  snprintf(g_list[g_count].id, sizeof g_list[g_count].id, "%s", id);
+  g_list[g_count].name = strdup(name);
+  g_count++;
 }
 
-void picker_open(void) {
+static int cmp_folder(const void *a, const void *b) {
+  return strcasecmp(((const Folder *)a)->name, ((const Folder *)b)->name);
+}
+
+/* Folders on this device. Listing is quick, so it runs on the caller. */
+static void load_local(void) {
+  int cap = 0;
+  if (g_depth <= 1) {
+#ifdef __linux__
+    static const char *const roots[] = {"/home", "/mnt", "/media", "/"};
+#else
+    /* A PS5 app cannot list "/", so offer the places music can live. */
+    static const char *const roots[] = {"/data",     "/mnt/usb0", "/mnt/usb1", "/mnt/usb2",
+                                        "/mnt/usb3", "/mnt/usb4", "/mnt/usb5", "/mnt/usb6",
+                                        "/mnt/usb7", "/mnt/ext0", "/mnt/ext1"};
+#endif
+    for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) {
+      DIR *d = opendir(roots[i]);
+      if (!d) continue;
+      closedir(d);
+      add_entry(&cap, roots[i], roots[i]);
+    }
+    if (g_count == 0) snprintf(g_error, sizeof g_error, "No storage this app can read was found.");
+    return;
+  }
+  const char *dir = g_stack[g_depth - 1].id;
+  DIR        *d   = opendir(dir);
+  if (!d) {
+    snprintf(g_error, sizeof g_error, "This folder cannot be opened.");
+    return;
+  }
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (e->d_name[0] == '.') continue;
+    char        path[600];
+    struct stat st;
+    if (snprintf(path, sizeof path, "%s%s%s", dir, strcmp(dir, "/") ? "/" : "", e->d_name) >=
+        (int)sizeof path)
+      continue;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) add_entry(&cap, path, e->d_name);
+  }
+  closedir(d);
+  qsort(g_list, (size_t)g_count, sizeof(Folder), cmp_folder);
+}
+
+static void start_load(void) {
+  if (g_thread) SDL_WaitThread(g_thread, NULL);
+  g_thread = NULL;
+  clear_list();
+  g_error[0] = 0;
+  if (g_local) {
+    load_local();
+    return;
+  }
+  g_loading = true;
+  g_thread  = SDL_CreateThread(load_thread, "picker", NULL);
+}
+
+void picker_open(bool local) {
   if (g_loading) return;
   for (int i = 0; i < g_depth; i++) free(g_stack[i].name);
-  g_depth         = 1;
+  g_local          = local;
+  g_depth          = 1;
   g_stack[0].id[0] = 0;
-  g_stack[0].name  = strdup("My Drive");
+  g_stack[0].name  = strdup(local ? "This device" : "My Drive");
   start_load();
+}
+
+bool picker_is_local(void) {
+  return g_local;
 }
 
 void picker_close(void) {
@@ -152,6 +218,10 @@ const char *picker_current_id(void) {
 
 void picker_path(char *out, size_t n) {
   out[0] = 0;
+  if (g_local && g_depth > 1) {
+    snprintf(out, n, "%s", g_stack[g_depth - 1].id);
+    return;
+  }
   for (int i = 0; i < g_depth; i++) {
     size_t used = strlen(out);
     snprintf(out + used, n - used, "%s%s", i ? " / " : "", g_stack[i].name);

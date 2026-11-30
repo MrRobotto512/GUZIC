@@ -1,17 +1,19 @@
-/* DriveTunes - a Google Drive music player for jailbroken PS5s (and Linux). */
+/* GuZic - a music player for jailbroken PS5s (and Linux) that plays a library
+ * mirrored from Google Drive or read from a local folder. */
 #pragma once
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define APP_NAME "DriveTunes"
+#define APP_NAME    "GuZic"
+#define APP_VERSION "0.2.0"
 
 /* ---------------------------------------------------------------- util.c */
 
 typedef struct {
   char assets_dir[512];     /* read-only: fonts, CA bundle */
-  char data_dir[512];       /* writable: token, library index, music */
+  char data_dir[512];       /* writable: token, library index, music, art */
   char client_id[256];      /* Google OAuth "Web application" client */
   char client_secret[128];
   char redirect_uri[256];   /* hosted redirect page, or http://localhost:PORT/cb */
@@ -22,7 +24,26 @@ typedef struct {
 
 extern Config g_cfg;
 
+enum { SOURCE_DRIVE, SOURCE_LOCAL };
+enum { VIZ_ZUNE, VIZ_BARS, VIZ_COUNT };
+
+/* Choices made on screen, kept in <data>/settings.json. */
+typedef struct {
+  int  source;           /* SOURCE_DRIVE or SOURCE_LOCAL */
+  bool chosen;           /* a Drive folder (or the whole Drive) has been picked */
+  char root_id[64];      /* Drive folder id; "" = the whole Drive */
+  char root_path[512];   /* for display, e.g. "My Drive / Music" */
+  char local_path[512];  /* music folder on this device; "" = not picked */
+  int  visualizer;       /* VIZ_* */
+  int  theme;            /* index into the UI's theme table */
+} Settings;
+
+extern Settings g_settings;
+
 bool  config_load(const char *path);
+void  settings_load(void);
+bool  settings_save(void);
+bool  source_ready(void);  /* the current source has a folder picked */
 void  log_open(void);
 void  log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 char *read_file(const char *path, size_t *len);          /* malloc'd, NUL-terminated */
@@ -30,18 +51,7 @@ bool  write_file(const char *path, const char *data);
 void  data_path(char *out, size_t n, const char *name);  /* <data_dir>/<name> */
 void  make_dir(const char *path);
 const char *file_ext(const char *name);                  /* "mp3", "flac" or "" */
-
-/* Choices made on screen, kept in <data>/settings.json. */
-typedef struct {
-  bool chosen;          /* a music folder (or the whole Drive) has been picked */
-  char root_id[64];     /* Drive folder id; "" = the whole Drive */
-  char root_path[512];  /* for display, e.g. "My Drive / Music" */
-} Settings;
-
-extern Settings g_settings;
-
-void settings_load(void);
-bool settings_save(void);
+uint64_t hash_str(const char *s);                        /* FNV-1a */
 
 /* ---------------------------------------------------------------- http.c */
 
@@ -71,13 +81,27 @@ const char *auth_error(void);
 bool        auth_access_token(char *out, size_t n, bool force_refresh);
 void        auth_signout(void);
 
+/* ---------------------------------------------------------------- tags.c */
+
+typedef struct {
+  char title[256], artist[256], album[256];
+  int  track, disc;
+} Tags;
+
+bool tags_read(const char *path, Tags *out);  /* ID3v2/ID3v1 or FLAC comments */
+bool tags_read_art(const char *path, unsigned char **data, size_t *len); /* malloc'd image file */
+
 /* ------------------------------------------------------------- library.c */
 
 typedef struct {
-  char    id[64];   /* Drive file id */
+  char    id[64];   /* Drive file id, or a hash of the path for local files */
   char   *name;     /* file name, e.g. "01 Song.flac" */
-  char   *dir;      /* Drive folder path, e.g. "Artist/Album" ("" = top) */
+  char   *dir;      /* folder path for display ("" = top) */
+  char   *path;     /* where the file is, or will be, on this device */
   int64_t size;
+  bool    scanned;  /* tags have been read */
+  char   *title, *artist, *album; /* never NULL; fall back to name / "unknown" */
+  int     track_no, disc_no;
 } Track;
 
 typedef struct {
@@ -87,13 +111,15 @@ typedef struct {
 
 Library *lib_new(void);
 void     lib_free(Library *lib);
-void     lib_add(Library *lib, const char *id, const char *name,
-                 const char *dir, int64_t size);
-void     lib_sort(Library *lib);
+Track   *lib_add(Library *lib, const char *id, const char *name, const char *dir,
+                 const char *path, int64_t size); /* path NULL = Drive download path */
+void     track_set_tags(Track *t, const Tags *tags);
+void     track_scan(Track *t);                    /* read tags from t->path */
+const Track *lib_find(const Library *lib, const char *id); /* needs lib_sort_by_id */
+void     lib_sort_by_id(Library *lib);
 Library *lib_clone(const Library *lib);
 bool     lib_save(const Library *lib);
 Library *lib_load(void);
-void     track_path(const Track *t, char *out, size_t n);
 bool     track_is_local(const Track *t);
 
 /* ---------------------------------------------------------------- sync.c */
@@ -115,20 +141,21 @@ long     drive_get(const char *url, Buf *out);  /* authorised GET, retries once 
 void     sync_start(void);          /* no-op while a sync is running */
 bool     sync_running(void);
 void     sync_stop(void);           /* cancel and join */
-Library *sync_take_library(void);   /* new index from the last listing, or NULL */
+Library *sync_take_library(void);   /* a newer library, or NULL */
 
 /* -------------------------------------------------------------- picker.c */
 
-void        picker_open(void);       /* start at the top of My Drive */
+void        picker_open(bool local);  /* Drive folders, or folders on this device */
 void        picker_close(void);
+bool        picker_is_local(void);
 bool        picker_loading(void);
 const char *picker_error(void);
 int         picker_count(void);
 const char *picker_name(int i);
 void        picker_enter(int i);
-bool        picker_up(void);         /* false when already at the top */
+bool        picker_up(void);          /* false when already at the top */
 void        picker_retry(void);
-const char *picker_current_id(void); /* "" at the top */
+const char *picker_current_id(void);  /* Drive id or local path; "" at the top */
 void        picker_path(char *out, size_t n);
 
 /* -------------------------------------------------------------- player.c */
@@ -136,15 +163,52 @@ void        picker_path(char *out, size_t n);
 typedef struct {
   bool   active, paused;
   int    index, count;
-  char   title[256];
+  char   title[256], artist[256], album[256];
+  char   path[700];
   double pos, dur;   /* seconds */
 } PlayerInfo;
 
+typedef struct {
+  const char *path, *title, *artist, *album;
+} QueueItem;
+
 bool player_init(void);
 void player_shutdown(void);
-void player_set_queue(char **paths, char **titles, int count, int start);
+void player_set_queue(const QueueItem *items, int count, int start); /* copies */
 void player_toggle_pause(void);
 void player_next(void);
 void player_prev(void);
 void player_seek_rel(double seconds);
 void player_info(PlayerInfo *info);
+int  player_tap(float *out, int n);   /* the most recent n mono samples being heard */
+
+/* ----------------------------------------------------------------- viz.c */
+
+#define VIZ_BANDS 40
+
+void viz_update(void);                /* call once per frame */
+const float *viz_bands(void);         /* VIZ_BANDS levels, 0..1 */
+const float *viz_peaks(void);         /* falling peak caps, 0..1 */
+const float *viz_wave(int *count);    /* recent waveform, -1..1 */
+
+/* -------------------------------------------------------------- update.c */
+
+enum { UPDATE_IDLE, UPDATE_CHECKING, UPDATE_CURRENT, UPDATE_AVAILABLE, UPDATE_DOWNLOADING,
+       UPDATE_INSTALLED, UPDATE_ERROR };
+
+void        update_check(void);     /* ask GitHub for the latest release */
+void        update_activate(void);  /* check, or install what the check found */
+int         update_state(void);
+const char *update_text(void);      /* one line for the settings screen */
+void        update_shutdown(void);
+
+/* ----------------------------------------------------------------- art.c */
+
+struct SDL_Renderer;
+struct SDL_Texture;
+
+void                art_init(struct SDL_Renderer *ren);
+struct SDL_Texture *art_get(const char *key, const char *track_path); /* NULL until loaded */
+void                art_pump(void);        /* main thread, once per frame */
+void                art_clear_cache(void); /* forget everything, on disk too */
+void                art_shutdown(void);

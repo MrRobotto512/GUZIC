@@ -1,6 +1,7 @@
 #define SDL_MAIN_HANDLED
 #include "app.h"
 
+#include <ctype.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,25 +16,81 @@
 
 #define W 1920
 #define H 1080
-#define ROW_H 64
-#define LIST_TOP 150
-#define LIST_ROWS 11
-#define MARGIN 90
+#define MARGIN 80
+#define LIST_TOP 262
+#define LIST_BOTTOM 900
+#define BAR_TOP 920
 
 static SDL_Window   *g_win;
 static SDL_Renderer *g_ren;
-static TTF_Font     *g_font_s, *g_font_m, *g_font_b, *g_font_l;
 static uint32_t      g_frame;
 
-static const SDL_Color C_BG     = {16, 18, 24, 255};
-static const SDL_Color C_PANEL  = {28, 32, 42, 255};
-static const SDL_Color C_SEL    = {40, 90, 170, 255};
-static const SDL_Color C_TEXT   = {235, 238, 245, 255};
-static const SDL_Color C_DIM    = {140, 148, 165, 255};
-static const SDL_Color C_ACCENT = {90, 170, 255, 255};
-static const SDL_Color C_WARN   = {255, 170, 80, 255};
+/* ------------------------------------------------------------------ themes */
 
-/* ------------------------------------------------------------ text drawing */
+typedef struct {
+  const char *name;
+  SDL_Color   bg, panel, text, dim, a, b; /* a -> b is the accent gradient */
+} Theme;
+
+static const Theme g_themes[] = {
+    {"sunset", {12, 12, 14, 255}, {30, 30, 36, 255}, {240, 240, 244, 255}, {120, 120, 132, 255},
+     {236, 31, 143, 255}, {247, 148, 29, 255}},
+    {"ocean", {8, 12, 18, 255}, {24, 32, 44, 255}, {236, 242, 248, 255}, {110, 124, 142, 255},
+     {45, 127, 249, 255}, {47, 214, 195, 255}},
+    {"forest", {10, 14, 10, 255}, {26, 34, 26, 255}, {238, 244, 236, 255}, {116, 132, 114, 255},
+     {108, 194, 74, 255}, {242, 209, 62, 255}},
+};
+#define THEME_COUNT ((int)(sizeof g_themes / sizeof g_themes[0]))
+
+static const Theme *T(void) {
+  return &g_themes[g_settings.theme % THEME_COUNT];
+}
+
+/* ----------------------------------------------------------------- drawing */
+
+enum { LIGHT, REGULAR, SEMI };
+
+static TTF_Font *font(int weight, int size) {
+  static struct {
+    int       weight, size;
+    TTF_Font *f;
+  } cache[24];
+  static const char *const files[] = {"NotoSans-Light.ttf", "NotoSans-Regular.ttf",
+                                      "NotoSans-SemiBold.ttf"};
+  for (int i = 0; i < 24; i++) {
+    if (cache[i].size && cache[i].weight == weight && cache[i].size == size) return cache[i].f;
+    if (!cache[i].size) {
+      char path[700];
+      snprintf(path, sizeof path, "%s/%s", g_cfg.assets_dir, files[weight]);
+      cache[i].weight = weight;
+      cache[i].size   = size;
+      cache[i].f      = TTF_OpenFont(path, size);
+      if (!cache[i].f) log_msg("font: cannot load %s: %s", path, TTF_GetError());
+      return cache[i].f;
+    }
+  }
+  return NULL;
+}
+
+static void fill(int x, int y, int w, int h, SDL_Color c) {
+  SDL_Rect r = {x, y, w, h};
+  SDL_SetRenderDrawBlendMode(g_ren, c.a < 255 ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+  SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, c.a);
+  SDL_RenderFillRect(g_ren, &r);
+}
+
+static SDL_Color mix(SDL_Color a, SDL_Color b, float t) {
+  SDL_Color c = {(Uint8)(a.r + (b.r - a.r) * t), (Uint8)(a.g + (b.g - a.g) * t),
+                 (Uint8)(a.b + (b.b - a.b) * t), 255};
+  return c;
+}
+
+/* The accent gradient, left to right. */
+static void grad(int x, int y, int w, int h) {
+  const int step = 8;
+  for (int i = 0; i < w; i += step)
+    fill(x + i, y, i + step > w ? w - i : step, h, mix(T()->a, T()->b, (float)i / (float)(w > 1 ? w : 1)));
+}
 
 typedef struct {
   char        *key;
@@ -42,32 +99,25 @@ typedef struct {
   uint32_t     used;
 } TextEnt;
 
-static TextEnt g_text[256];
+static TextEnt g_text[512];
 
-static void fill(int x, int y, int w, int h, SDL_Color c) {
-  SDL_Rect r = {x, y, w, h};
-  SDL_SetRenderDrawColor(g_ren, c.r, c.g, c.b, c.a);
-  SDL_RenderFillRect(g_ren, &r);
-}
-
-/* Draws UTF-8 text, clipped to max_w pixels. Returns the drawn width.
-   Rendered strings are cached as textures because rasterising is slow. */
-static int text(TTF_Font *font, SDL_Color col, int x, int y, int max_w, const char *s) {
-  if (!s || !*s || !font) return 0;
-  char key[600];
-  snprintf(key, sizeof key, "%p|%02x%02x%02x|%s", (void *)font, col.r, col.g, col.b, s);
+/* Draws UTF-8 text clipped to max_w pixels (0 = no limit) and returns the
+   drawn width. Rendered strings are cached as textures. */
+static int text_a(TTF_Font *f, SDL_Color col, int x, int y, int max_w, const char *s, Uint8 alpha) {
+  if (!s || !*s || !f) return 0;
+  char key[640];
+  snprintf(key, sizeof key, "%p|%02x%02x%02x|%s", (void *)f, col.r, col.g, col.b, s);
 
   TextEnt *e = NULL, *victim = &g_text[0];
-  for (int i = 0; i < 256; i++) {
+  for (int i = 0; i < 512; i++) {
     if (g_text[i].key && !strcmp(g_text[i].key, key)) {
       e = &g_text[i];
       break;
     }
     if (!g_text[i].key || g_text[i].used < victim->used) victim = &g_text[i];
-    if (!victim->key) continue;
   }
   if (!e) {
-    SDL_Surface *surf = TTF_RenderUTF8_Blended(font, s, col);
+    SDL_Surface *surf = TTF_RenderUTF8_Blended(f, s, col);
     if (!surf) return 0;
     e = victim;
     if (e->tex) SDL_DestroyTexture(e->tex);
@@ -82,34 +132,210 @@ static int text(TTF_Font *font, SDL_Color col, int x, int y, int max_w, const ch
   if (!e->tex) return 0;
   int      w   = max_w > 0 && e->w > max_w ? max_w : e->w;
   SDL_Rect src = {0, 0, w, e->h}, dst = {x, y, w, e->h};
+  SDL_SetTextureAlphaMod(e->tex, alpha);
   SDL_RenderCopy(g_ren, e->tex, &src, &dst);
   return w;
 }
 
-static int text_width(TTF_Font *font, const char *s) {
+static int text(TTF_Font *f, SDL_Color col, int x, int y, int max_w, const char *s) {
+  return text_a(f, col, x, y, max_w, s, 255);
+}
+
+static int text_width(TTF_Font *f, const char *s) {
   int w = 0;
-  if (font) TTF_SizeUTF8(font, s, &w, NULL);
+  if (f && s) TTF_SizeUTF8(f, s, &w, NULL);
   return w;
 }
 
-static void text_center(TTF_Font *font, SDL_Color col, int y, const char *s) {
-  text(font, col, (W - text_width(font, s)) / 2, y, 0, s);
+static void text_center(TTF_Font *f, SDL_Color col, int y, const char *s) {
+  text(f, col, (W - text_width(f, s)) / 2, y, 0, s);
 }
 
-/* ---------------------------------------------------------------- browsing */
+static void text_right(TTF_Font *f, SDL_Color col, int right, int y, const char *s) {
+  text(f, col, right - text_width(f, s), y, 0, s);
+}
+
+static void lower(char *out, size_t n, const char *s) {
+  size_t i = 0;
+  for (; s[i] && i + 1 < n; i++) out[i] = (char)tolower((unsigned char)s[i]);
+  out[i] = 0;
+}
+
+/* Album art, or a plain tile with the album's initial while there is none. */
+static void draw_art(const char *key, const char *track_path, const char *label, int x, int y, int size) {
+  SDL_Texture *tex = art_get(key, track_path);
+  if (tex) {
+    SDL_Rect dst = {x, y, size, size};
+    SDL_SetTextureAlphaMod(tex, 255);
+    SDL_RenderCopy(g_ren, tex, NULL, &dst);
+    return;
+  }
+  fill(x, y, size, size, T()->panel);
+  char initial[8] = "";
+  if (label && *label) {
+    int n = 1; /* one UTF-8 character */
+    while ((label[n] & 0xC0) == 0x80 && n < 4) n++;
+    memcpy(initial, label, (size_t)n);
+    initial[n] = 0;
+  }
+  TTF_Font *f = font(LIGHT, size > 150 ? 84 : 40);
+  text(f, T()->dim, x + (size - text_width(f, initial)) / 2, y + size / 2 - (size > 150 ? 60 : 30), 0,
+       initial);
+}
+
+/* ----------------------------------------------------------- library index */
 
 typedef struct {
-  bool  is_dir;
-  char *label;
-  int   track; /* index into g_lib->tracks, for files */
-  bool  local;
-} Item;
+  const char *name;
+  int         first, count; /* albums */
+} ArtistRow;
 
-static Library *g_lib;
-static char     g_dir[1024]; /* current folder path, "" = top */
-static Item    *g_items;
-static int      g_item_count, g_sel, g_scroll;
-static int      g_view_done = -1;
+typedef struct {
+  const char *name, *artist;
+  int        *tracks; /* into g_order */
+  int         count;
+  char        key[24];
+} AlbumRow;
+
+static Library   *g_lib;
+static int       *g_order;
+static int        g_order_count;
+static ArtistRow *g_artists;
+static AlbumRow  *g_albums;
+static int        g_artist_count, g_album_count;
+
+static int g_col;                         /* focused column: 0 artists, 1 albums, 2 songs */
+static int g_artist_sel, g_artist_scroll; /* 0 = all artists */
+static int g_album_sel, g_album_scroll;   /* within the selected artist's albums */
+static int g_song_sel, g_song_scroll;
+
+static int cmp_order(const void *a, const void *b) {
+  const Track *x = &g_lib->tracks[*(const int *)a], *y = &g_lib->tracks[*(const int *)b];
+  int          c = strcasecmp(x->artist, y->artist);
+  if (!c) c = strcasecmp(x->album, y->album);
+  if (!c) c = x->disc_no - y->disc_no;
+  if (!c) c = x->track_no - y->track_no;
+  if (!c) c = strcasecmp(x->title, y->title);
+  return c;
+}
+
+static void album_key(const char *artist, const char *album, char *out, size_t n) {
+  char both[600];
+  lower(both, 256, artist);
+  size_t used = strlen(both);
+  both[used++] = 1;
+  lower(both + used, 256, album);
+  snprintf(out, n, "%016llx", (unsigned long long)hash_str(both));
+}
+
+static void album_range(int *first, int *count) {
+  if (g_artist_sel <= 0 || g_artist_sel > g_artist_count) {
+    *first = 0;
+    *count = g_album_count;
+  } else {
+    *first = g_artists[g_artist_sel - 1].first;
+    *count = g_artists[g_artist_sel - 1].count;
+  }
+}
+
+static AlbumRow *current_album(void) {
+  int first, count;
+  album_range(&first, &count);
+  return count > 0 && g_album_sel < count ? &g_albums[first + g_album_sel] : NULL;
+}
+
+#define ARTIST_ROWS 12
+#define SONG_ROWS 13
+#define ALBUM_COLS 3
+
+static void clamp_selection(void) {
+  if (g_artist_sel > g_artist_count) g_artist_sel = g_artist_count;
+  if (g_artist_sel < 0) g_artist_sel = 0;
+  if (g_artist_sel < g_artist_scroll) g_artist_scroll = g_artist_sel;
+  if (g_artist_sel >= g_artist_scroll + ARTIST_ROWS) g_artist_scroll = g_artist_sel - ARTIST_ROWS + 1;
+
+  int first, count;
+  album_range(&first, &count);
+  if (g_album_sel >= count) g_album_sel = count - 1;
+  if (g_album_sel < 0) g_album_sel = 0;
+  int row = g_album_sel / ALBUM_COLS;
+  if (row < g_album_scroll) g_album_scroll = row;
+  if (row > g_album_scroll + 1) g_album_scroll = row - 1;
+
+  AlbumRow *al    = current_album();
+  int       songs = al ? al->count : 0;
+  if (g_song_sel >= songs) g_song_sel = songs - 1;
+  if (g_song_sel < 0) g_song_sel = 0;
+  if (g_song_sel < g_song_scroll) g_song_scroll = g_song_sel;
+  if (g_song_sel >= g_song_scroll + SONG_ROWS) g_song_scroll = g_song_sel - SONG_ROWS + 1;
+}
+
+/* Rebuilds the artist/album index from the tracks that are on this device,
+   keeping the selection on the same artist and album where they still exist. */
+static void build_index(void) {
+  char      keep_artist[256] = "", keep_album[24] = "";
+  AlbumRow *cur = current_album();
+  if (g_artist_sel > 0 && g_artist_sel <= g_artist_count)
+    snprintf(keep_artist, sizeof keep_artist, "%s", g_artists[g_artist_sel - 1].name);
+  if (cur) snprintf(keep_album, sizeof keep_album, "%s", cur->key);
+
+  free(g_order);
+  free(g_artists);
+  free(g_albums);
+  g_order   = NULL;
+  g_artists = NULL;
+  g_albums  = NULL;
+  g_order_count = g_artist_count = g_album_count = 0;
+  if (!g_lib || g_lib->count == 0) {
+    clamp_selection();
+    return;
+  }
+
+  g_order = malloc((size_t)g_lib->count * sizeof(int));
+  for (int i = 0; i < g_lib->count; i++)
+    if (track_is_local(&g_lib->tracks[i])) g_order[g_order_count++] = i;
+  qsort(g_order, (size_t)g_order_count, sizeof(int), cmp_order);
+
+  g_albums  = malloc((size_t)(g_order_count + 1) * sizeof(AlbumRow));
+  g_artists = malloc((size_t)(g_order_count + 1) * sizeof(ArtistRow));
+  for (int i = 0; i < g_order_count; i++) {
+    const Track *t  = &g_lib->tracks[g_order[i]];
+    AlbumRow    *al = g_album_count ? &g_albums[g_album_count - 1] : NULL;
+    if (!al || strcasecmp(al->artist, t->artist) || strcasecmp(al->name, t->album)) {
+      ArtistRow *ar = g_artist_count ? &g_artists[g_artist_count - 1] : NULL;
+      if (!ar || strcasecmp(ar->name, t->artist)) {
+        ar        = &g_artists[g_artist_count++];
+        ar->name  = t->artist;
+        ar->first = g_album_count;
+        ar->count = 0;
+      }
+      ar->count++;
+      al         = &g_albums[g_album_count++];
+      al->name   = t->album;
+      al->artist = t->artist;
+      al->tracks = &g_order[i];
+      al->count  = 0;
+      album_key(t->artist, t->album, al->key, sizeof al->key);
+    }
+    al->count++;
+  }
+
+  if (keep_artist[0]) {
+    g_artist_sel = 0;
+    for (int i = 0; i < g_artist_count; i++)
+      if (!strcasecmp(g_artists[i].name, keep_artist)) g_artist_sel = i + 1;
+  }
+  if (keep_album[0]) {
+    int first, count;
+    album_range(&first, &count);
+    for (int i = 0; i < count; i++)
+      if (!strcmp(g_albums[first + i].key, keep_album)) g_album_sel = i;
+  }
+  clamp_selection();
+}
+
+/* ---------------------------------------------------------------- playback */
+
 static char     g_toast[200];
 static uint32_t g_toast_until;
 
@@ -118,188 +344,93 @@ static void toast(const char *msg) {
   g_toast_until = SDL_GetTicks() + 3000;
 }
 
-static int cmp_item(const void *a, const void *b) {
-  const Item *x = a, *y = b;
-  if (x->is_dir != y->is_dir) return x->is_dir ? -1 : 1;
-  return strcasecmp(x->label, y->label);
+static void draw_toast(void) {
+  if (!g_toast[0] || SDL_GetTicks() >= g_toast_until) return;
+  int tw = text_width(font(REGULAR, 30), g_toast);
+  grad((W - tw) / 2 - 40, 820, tw + 80, 66);
+  text(font(REGULAR, 30), T()->bg, (W - tw) / 2, 832, 0, g_toast);
 }
 
-static void free_items(void) {
-  for (int i = 0; i < g_item_count; i++) free(g_items[i].label);
-  free(g_items);
-  g_items      = NULL;
-  g_item_count = 0;
-}
-
-/* Rebuilds the list for g_dir. `select` names the row to put the cursor on. */
-static void build_view(const char *select) {
-  char keep[512] = "";
-  if (select)
-    snprintf(keep, sizeof keep, "%s", select);
-  else if (g_sel < g_item_count)
-    snprintf(keep, sizeof keep, "%s", g_items[g_sel].label);
-
-  free_items();
-  int    cap  = 64;
-  size_t dlen = strlen(g_dir);
-  g_items = malloc((size_t)cap * sizeof(Item));
-
-  for (int i = 0; g_lib && i < g_lib->count; i++) {
-    const Track *t = &g_lib->tracks[i];
-    Item         it = {0};
-    if (!strcasecmp(t->dir, g_dir)) {
-      it.label = strdup(t->name);
-      it.track = i;
-      it.local = track_is_local(t);
-    } else if (!strncasecmp(t->dir, g_dir, dlen) && (dlen == 0 || t->dir[dlen] == '/')) {
-      const char *child = t->dir + dlen + (dlen ? 1 : 0);
-      size_t      n     = strcspn(child, "/");
-      bool        seen  = false;
-      for (int k = 0; k < g_item_count && !seen; k++)
-        seen = g_items[k].is_dir && strlen(g_items[k].label) == n &&
-               !strncasecmp(g_items[k].label, child, n);
-      if (seen) continue;
-      it.is_dir = true;
-      it.label  = malloc(n + 1);
-      memcpy(it.label, child, n);
-      it.label[n] = 0;
-    } else {
-      continue;
+static void play_tracks(const int *tracks, int count, int start, bool shuffle) {
+  if (count <= 0) {
+    toast("Nothing to play yet.");
+    return;
+  }
+  QueueItem *q = malloc((size_t)count * sizeof(QueueItem));
+  for (int i = 0; i < count; i++) {
+    const Track *t = &g_lib->tracks[tracks[i]];
+    q[i] = (QueueItem){t->path, t->title, t->artist, t->album};
+  }
+  if (shuffle) {
+    for (int i = count - 1; i > 0; i--) {
+      int       j = rand() % (i + 1);
+      QueueItem t = q[i];
+      q[i] = q[j], q[j] = t;
     }
-    if (g_item_count == cap) {
-      cap *= 2;
-      g_items = realloc(g_items, (size_t)cap * sizeof(Item));
-    }
-    g_items[g_item_count++] = it;
+    start = 0;
   }
-  qsort(g_items, (size_t)g_item_count, sizeof(Item), cmp_item);
-
-  g_sel = 0;
-  for (int i = 0; i < g_item_count; i++)
-    if (!strcmp(g_items[i].label, keep)) g_sel = i;
-  g_view_done = g_sync.done;
+  player_set_queue(q, count, start);
+  free(q);
 }
 
-static void clamp_scroll(void) {
-  if (g_sel >= g_item_count) g_sel = g_item_count - 1;
-  if (g_sel < 0) g_sel = 0;
-  if (g_sel < g_scroll) g_scroll = g_sel;
-  if (g_sel >= g_scroll + LIST_ROWS) g_scroll = g_sel - LIST_ROWS + 1;
-  if (g_scroll < 0) g_scroll = 0;
-}
+/* ---------------------------------------------------------------- app flow */
 
-static void move_sel(int delta) {
-  g_sel += delta;
-  clamp_scroll();
-}
-
-static char *title_of(const char *name) {
-  char *t   = strdup(name);
-  char *dot = strrchr(t, '.');
-  if (dot) *dot = 0;
-  return t;
-}
-
-static void play_folder_from(int item_index) {
-  char **paths  = calloc((size_t)g_item_count + 1, sizeof(char *));
-  char **titles = calloc((size_t)g_item_count + 1, sizeof(char *));
-  int    n = 0, start = 0;
-  for (int i = 0; i < g_item_count; i++) {
-    const Item *it = &g_items[i];
-    if (it->is_dir || !track_is_local(&g_lib->tracks[it->track])) continue;
-    char path[700];
-    track_path(&g_lib->tracks[it->track], path, sizeof path);
-    if (i == item_index) start = n;
-    paths[n]    = strdup(path);
-    titles[n++] = title_of(it->label);
-  }
-  player_set_queue(paths, titles, n, start);
-  for (int i = 0; i < n; i++) free(paths[i]), free(titles[i]);
-  free(paths);
-  free(titles);
-}
-
-static void play_shuffled(void) {
-  if (!g_lib) return;
-  char **paths  = calloc((size_t)g_lib->count + 1, sizeof(char *));
-  char **titles = calloc((size_t)g_lib->count + 1, sizeof(char *));
-  int    n = 0;
-  for (int i = 0; i < g_lib->count; i++) {
-    const Track *t = &g_lib->tracks[i];
-    if (!track_is_local(t)) continue;
-    char path[700];
-    track_path(t, path, sizeof path);
-    paths[n]    = strdup(path);
-    titles[n++] = title_of(t->name);
-  }
-  for (int i = n - 1; i > 0; i--) {
-    int   j  = rand() % (i + 1);
-    char *p  = paths[i], *t = titles[i];
-    paths[i] = paths[j], titles[i] = titles[j];
-    paths[j] = p, titles[j] = t;
-  }
-  if (n == 0)
-    toast("Nothing downloaded yet.");
-  else
-    player_set_queue(paths, titles, n, 0);
-  for (int i = 0; i < n; i++) free(paths[i]), free(titles[i]);
-  free(paths);
-  free(titles);
-}
-
-static void activate(void) {
-  if (g_sel >= g_item_count) return;
-  const Item *it = &g_items[g_sel];
-  if (it->is_dir) {
-    size_t used = strlen(g_dir);
-    snprintf(g_dir + used, sizeof g_dir - used, "%s%s", used ? "/" : "", it->label);
-    g_scroll = 0;
-    build_view("");
-  } else if (!track_is_local(&g_lib->tracks[it->track])) {
-    toast("Not downloaded yet.");
-  } else {
-    play_folder_from(g_sel);
-  }
-}
-
-static void go_up(void) {
-  if (!g_dir[0]) return;
-  char  from[sizeof g_dir];
-  char *slash = strrchr(g_dir, '/');
-  snprintf(from, sizeof from, "%s", slash ? slash + 1 : g_dir);
-  if (slash)
-    *slash = 0;
-  else
-    g_dir[0] = 0;
-  build_view(from);
-  clamp_scroll();
-}
-
-/* ----------------------------------------------------------------- screens */
-
-typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_BROWSE } Screen;
+typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_COLLECTION, SCR_PLAYING, SCR_SETTINGS } Screen;
+enum { PIVOT_COLLECTION, PIVOT_PLAYING, PIVOT_SETTINGS, PIVOT_COUNT };
 
 static bool g_configured;
-static bool g_picking; /* the folder picker was opened from the library */
+static bool g_picking;
+static bool g_was_signed;
+static int  g_pivot;
 static int  g_pick_sel, g_pick_scroll;
+static int  g_set_sel;
+#define PICK_ROWS 10
 
 static Screen current_screen(void) {
-  if (!g_configured) return SCR_SETUP;
-  if (auth_state() != AUTH_OK) return SCR_SIGNIN;
-  return g_picking || !g_settings.chosen ? SCR_PICK : SCR_BROWSE;
+  if (g_picking) return SCR_PICK;
+  if (g_settings.source == SOURCE_DRIVE) {
+    if (!g_configured) return SCR_SETUP;
+    if (auth_state() != AUTH_OK) return SCR_SIGNIN;
+  }
+  if (!source_ready()) return SCR_PICK;
+  return g_pivot == PIVOT_PLAYING ? SCR_PLAYING : g_pivot == PIVOT_SETTINGS ? SCR_SETTINGS : SCR_COLLECTION;
 }
 
-static void open_picker(void) {
+static void open_picker(bool local) {
   g_pick_sel = g_pick_scroll = 0;
-  picker_open();
+  g_picking  = true;
+  picker_open(local);
 }
 
-/* What to do once signed in: sync, or ask for the music folder first. */
-static void after_signin(void) {
-  if (g_settings.chosen)
-    sync_start();
-  else
-    open_picker();
+static void restart_sync(void) {
+  sync_stop();
+  sync_start();
+}
+
+/* Gets the current music source going: sign in, pick a folder, or sync. */
+static void ensure_source(void) {
+  if (g_settings.source == SOURCE_LOCAL) {
+    if (g_settings.local_path[0])
+      restart_sync();
+    else
+      open_picker(true);
+    return;
+  }
+  if (!g_configured) return; /* the setup screen explains */
+  if (auth_state() != AUTH_OK) {
+    if (auth_state() != AUTH_WAITING) auth_start_signin();
+  } else if (g_settings.chosen) {
+    restart_sync();
+  } else {
+    open_picker(false);
+  }
+}
+
+static void use_local_source(void) {
+  auth_stop();
+  g_settings.source = SOURCE_LOCAL;
+  settings_save();
+  ensure_source();
 }
 
 static void pick_move(int delta) {
@@ -308,141 +439,68 @@ static void pick_move(int delta) {
   if (g_pick_sel >= n) g_pick_sel = n - 1;
   if (g_pick_sel < 0) g_pick_sel = 0;
   if (g_pick_sel < g_pick_scroll) g_pick_scroll = g_pick_sel;
-  if (g_pick_sel >= g_pick_scroll + LIST_ROWS) g_pick_scroll = g_pick_sel - LIST_ROWS + 1;
+  if (g_pick_sel >= g_pick_scroll + PICK_ROWS) g_pick_scroll = g_pick_sel - PICK_ROWS + 1;
 }
 
-/* Makes the folder shown in the picker the music folder and re-syncs. */
+/* Makes the folder shown in the picker the music folder and syncs it. */
 static void pick_choose(void) {
   if (picker_loading()) return;
-  snprintf(g_settings.root_id, sizeof g_settings.root_id, "%s", picker_current_id());
-  picker_path(g_settings.root_path, sizeof g_settings.root_path);
-  g_settings.chosen = true;
+  if (picker_is_local()) {
+    if (!picker_current_id()[0]) {
+      toast("Open a folder first.");
+      return;
+    }
+    snprintf(g_settings.local_path, sizeof g_settings.local_path, "%s", picker_current_id());
+    g_settings.source = SOURCE_LOCAL;
+    log_msg("settings: music folder is now %s", g_settings.local_path);
+  } else {
+    snprintf(g_settings.root_id, sizeof g_settings.root_id, "%s", picker_current_id());
+    picker_path(g_settings.root_path, sizeof g_settings.root_path);
+    g_settings.chosen = true;
+    g_settings.source = SOURCE_DRIVE;
+    log_msg("settings: music folder is now %s", g_settings.root_path);
+  }
   if (!settings_save()) log_msg("settings: could not save settings.json");
-  log_msg("settings: music folder is now %s", g_settings.root_path);
   g_picking = false;
-  g_dir[0]  = 0;
-  g_scroll  = 0;
-  sync_stop();
-  sync_start();
+  g_pivot   = PIVOT_COLLECTION;
+  restart_sync();
 }
 
-static void fmt_time(char *out, size_t n, double sec) {
-  int s = sec > 0 ? (int)sec : 0;
-  snprintf(out, n, "%d:%02d", s / 60, s % 60);
-}
-
-static void draw_header(const char *right) {
-  text(g_font_l, C_TEXT, MARGIN, 34, 0, APP_NAME);
-  if (right && *right)
-    text(g_font_s, C_DIM, W - MARGIN - text_width(g_font_s, right), 70, 0, right);
-}
-
-static void draw_setup(void) {
-  draw_header("");
-  text_center(g_font_b, C_TEXT, 330, "One-time setup needed");
-  text_center(g_font_m, C_DIM, 430, "config.json is missing or incomplete.");
-  text_center(g_font_m, C_DIM, 490,
-              "It needs client_id, client_secret and redirect_uri from your Google Cloud project.");
-  text_center(g_font_m, C_DIM, 550, "See README.md, copy the file next to the app, then restart.");
-}
-
-static void draw_signin(void) {
-  draw_header("");
-  if (auth_state() != AUTH_WAITING) {
-    text_center(g_font_b, C_WARN, 420, "Sign-in could not start");
-    text_center(g_font_m, C_DIM, 510, auth_error());
-    text_center(g_font_s, C_DIM, 600, "Press Cross to try again.");
-    return;
+static void pick_cancel(void) {
+  if (picker_is_local() && !g_settings.local_path[0]) {
+    /* backing out of the first local pick returns to Google Drive */
+    g_settings.source = SOURCE_DRIVE;
+    settings_save();
+    g_picking = false;
+    ensure_source();
+  } else if (source_ready()) {
+    g_picking = false;
   }
-
-  const char *url = auth_signin_url();
-  uint8_t     qr[qrcodegen_BUFFER_LEN_MAX], tmp[qrcodegen_BUFFER_LEN_MAX];
-  if (qrcodegen_encodeText(url, tmp, qr, qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
-                           qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true)) {
-    int             size = qrcodegen_getSize(qr), quiet = 4;
-    int             cell = 560 / (size + quiet * 2);
-    int             side = cell * (size + quiet * 2);
-    int             x0 = MARGIN + 60, y0 = 260;
-    const SDL_Color white = {255, 255, 255, 255}, black = {0, 0, 0, 255};
-    fill(x0, y0, side, side, white);
-    for (int y = 0; y < size; y++)
-      for (int x = 0; x < size; x++)
-        if (qrcodegen_getModule(qr, x, y))
-          fill(x0 + (x + quiet) * cell, y0 + (y + quiet) * cell, cell, cell, black);
-  }
-
-  int tx = 820;
-  text(g_font_b, C_TEXT, tx, 290, 0, "Sign in with Google");
-  text(g_font_m, C_DIM, tx, 400, 0, "1.  Connect your phone to the same Wi-Fi as this PS5.");
-  text(g_font_m, C_DIM, tx, 460, 0, "2.  Scan the code with your phone's camera.");
-  text(g_font_m, C_DIM, tx, 520, 0, "3.  Choose your Google account and allow read access.");
-  text(g_font_s, C_DIM, tx, 640, 0, "Or open this address on your phone:");
-  text(g_font_m, C_ACCENT, tx, 685, 0, url);
-  text(g_font_s, C_DIM, tx, 800, 0, "The app only ever reads from your Drive.");
 }
 
-static void draw_pick(void) {
-  char path[600];
-  picker_path(path, sizeof path);
-  draw_header("");
-  text(g_font_b, C_TEXT, MARGIN, 104, 0, "Choose your music folder");
-  text(g_font_s, C_ACCENT, MARGIN, 160, W - 2 * MARGIN, path);
-
-  int top = LIST_TOP + 60, rows = LIST_ROWS - 1, n = picker_count();
-  if (picker_loading()) {
-    text_center(g_font_m, C_DIM, 480, "Reading Google Drive...");
-  } else if (picker_error()[0]) {
-    text_center(g_font_m, C_WARN, 450, picker_error());
-    text_center(g_font_s, C_DIM, 520, "Press Cross to try again.");
-  } else if (n == 0) {
-    text_center(g_font_m, C_DIM, 480, "No folders inside this one.");
-  }
-  if (g_pick_sel >= g_pick_scroll + rows) g_pick_scroll = g_pick_sel - rows + 1;
-  for (int row = 0; row < rows; row++) {
-    int i = g_pick_scroll + row;
-    if (i >= n) break;
-    int y = top + row * ROW_H;
-    if (i == g_pick_sel) fill(MARGIN - 20, y, W - 2 * MARGIN + 40, ROW_H - 6, C_SEL);
-    text(g_font_b, C_ACCENT, MARGIN, y + 8, 0, ">");
-    text(g_font_m, C_TEXT, MARGIN + 50, y + 8, W - 2 * MARGIN - 60, picker_name(i));
-  }
-  if (n > rows) {
-    int track_h = rows * ROW_H;
-    int bar_h   = track_h * rows / n;
-    fill(W - 50, top + (track_h - bar_h) * g_pick_scroll / (n - rows), 8, bar_h, C_PANEL);
-  }
-
-  fill(0, 880, W, 120, C_PANEL);
-  char use[700];
-  if (picker_current_id()[0])
-    snprintf(use, sizeof use, "Triangle: use \"%s\" as the music folder", strrchr(path, '/') ? strrchr(path, '/') + 2 : path);
-  else
-    snprintf(use, sizeof use, "Triangle: use my whole Drive");
-  text(g_font_b, C_TEXT, MARGIN, 898, W - 2 * MARGIN, use);
-  text(g_font_s, C_DIM, MARGIN, 950, W - 2 * MARGIN,
-       "Only MP3 and FLAC files in the chosen folder, and the folders inside it, are downloaded.");
-  text(g_font_s, C_DIM, MARGIN, 1022, W - 2 * MARGIN,
-       g_settings.chosen ? "Cross: open folder     Circle: back / cancel     Triangle: choose"
-                         : "Cross: open folder     Circle: back     Triangle: choose");
-}
+/* ------------------------------------------------------------------ chrome */
 
 static void sync_summary(char *out, size_t n) {
   out[0] = 0;
+  bool local = g_settings.source == SOURCE_LOCAL;
   switch (g_sync.phase) {
   case SYNC_LISTING:
-    snprintf(out, n, "Reading Google Drive...  %d tracks found", g_sync.listed);
+    snprintf(out, n, "%s  %d songs found", local ? "scanning folder" : "reading google drive",
+             g_sync.listed);
     break;
   case SYNC_DOWNLOADING:
-    snprintf(out, n, "Downloading %d of %d   (%lld / %lld MB)", g_sync.done + g_sync.failed + 1,
-             g_sync.total, (long long)(g_sync.bytes_done >> 20),
-             (long long)(g_sync.bytes_total >> 20));
-    if (g_sync.total == 0) snprintf(out, n, "Checking files...");
+    if (g_sync.total == 0)
+      snprintf(out, n, "reading tags");
+    else
+      snprintf(out, n, "downloading %d of %d  (%lld / %lld MB)", g_sync.done + g_sync.failed + 1,
+               g_sync.total, (long long)(g_sync.bytes_done >> 20),
+               (long long)(g_sync.bytes_total >> 20));
     break;
   case SYNC_DONE:
     if (g_sync.failed)
-      snprintf(out, n, "Sync finished, %d files failed (see log.txt)", g_sync.failed);
+      snprintf(out, n, "%d files failed to download", g_sync.failed);
     else
-      snprintf(out, n, "Library up to date");
+      snprintf(out, n, "library up to date");
     break;
   case SYNC_ERROR:
     snprintf(out, n, "%s", g_sync.error);
@@ -450,103 +508,551 @@ static void sync_summary(char *out, size_t n) {
   }
 }
 
-static void draw_browse(void) {
+static void draw_wordmark(void) {
+  int w = text(font(SEMI, 34), T()->a, MARGIN, 30, 0, "gu");
+  text(font(SEMI, 34), T()->b, MARGIN + w, 30, 0, "zic");
+}
+
+/* The Zune-style row of big lowercase section names. */
+static void draw_pivots(void) {
+  static const char *const names[] = {"collection", "now playing", "settings"};
   char status[300];
   sync_summary(status, sizeof status);
-  draw_header(status);
+  draw_wordmark();
+  text_right(font(REGULAR, 22), g_sync.phase == SYNC_ERROR ? T()->b : T()->dim, W - MARGIN, 40, status);
 
-  text(g_font_s, C_ACCENT, MARGIN, 110, W - 2 * MARGIN, g_dir[0] ? g_dir : "All music");
-
-  if (g_item_count == 0) {
-    const char *msg = sync_running() ? "Reading your Google Drive..."
-                      : g_sync.phase == SYNC_ERROR ? "Sync failed. Press Triangle to retry."
-                                                   : "No MP3 or FLAC files found. Press Triangle to sync.";
-    text_center(g_font_m, C_DIM, 480, msg);
+  int x = MARGIN - 4;
+  for (int i = 0; i < PIVOT_COUNT; i++) {
+    SDL_Color c = i == g_pivot ? T()->text : mix(T()->bg, T()->dim, 0.55f);
+    x += text(font(LIGHT, 84), c, x, 70, 0, names[i]) + 56;
   }
+}
 
-  for (int row = 0; row < LIST_ROWS; row++) {
-    int i = g_scroll + row;
-    if (i >= g_item_count) break;
-    const Item *it = &g_items[i];
-    int         y  = LIST_TOP + row * ROW_H;
-    if (i == g_sel) fill(MARGIN - 20, y, W - 2 * MARGIN + 40, ROW_H - 6, C_SEL);
-    SDL_Color col = it->is_dir || it->local ? C_TEXT : C_DIM;
-    if (it->is_dir) {
-      text(g_font_b, C_ACCENT, MARGIN, y + 8, 0, ">");
-      text(g_font_b, col, MARGIN + 50, y + 8, W - 2 * MARGIN - 60, it->label);
-    } else {
-      int right = it->local ? 0 : 260;
-      text(g_font_m, col, MARGIN + 50, y + 8, W - 2 * MARGIN - 60 - right, it->label);
-      if (!it->local)
-        text(g_font_s, C_DIM, W - MARGIN - 230, y + 14, 0, "not downloaded");
-    }
-  }
-  if (g_item_count > LIST_ROWS) {
-    int track_h = LIST_ROWS * ROW_H;
-    int bar_h   = track_h * LIST_ROWS / g_item_count;
-    int bar_y   = LIST_TOP + (track_h - bar_h) * g_scroll / (g_item_count - LIST_ROWS);
-    fill(W - 50, bar_y, 8, bar_h, C_PANEL);
-  }
+static void fmt_time(char *out, size_t n, double sec) {
+  int s = sec > 0 ? (int)sec : 0;
+  snprintf(out, n, "%d:%02d", s / 60, s % 60);
+}
 
-  /* Now playing bar */
+static void draw_playbar(const char *hints) {
   PlayerInfo pi;
   player_info(&pi);
-  int by = 880;
-  fill(0, by, W, 120, C_PANEL);
+  fill(0, BAR_TOP, W, H - BAR_TOP, T()->panel);
   if (pi.active) {
-    char pos[32], dur[32], times[80], count[64];
+    char key[24], pos[32], dur[32], times[80], sub[600];
+    album_key(pi.artist, pi.album, key, sizeof key);
+    if (pi.dur > 0) grad(0, BAR_TOP, (int)(W * (pi.pos / pi.dur)), 5);
+    draw_art(key, pi.path, pi.album, MARGIN, BAR_TOP + 25, 110);
     fmt_time(pos, sizeof pos, pi.pos);
     fmt_time(dur, sizeof dur, pi.dur);
-    snprintf(times, sizeof times, "%s / %s", pos, dur);
-    snprintf(count, sizeof count, "%s  %d of %d", pi.paused ? "Paused" : "Playing",
-             pi.index + 1, pi.count);
-    int tw = text_width(g_font_s, times);
-    text(g_font_b, C_TEXT, MARGIN, by + 14, W - 2 * MARGIN - tw - 60, pi.title);
-    text(g_font_s, C_DIM, W - MARGIN - tw, by + 22, 0, times);
-    text(g_font_s, C_DIM, MARGIN, by + 68, 0, count);
-    int bx = MARGIN + 360, bw = W - MARGIN - bx;
-    fill(bx, by + 84, bw, 6, C_BG);
-    if (pi.dur > 0) fill(bx, by + 84, (int)(bw * (pi.pos / pi.dur)), 6, C_ACCENT);
+    snprintf(times, sizeof times, "%s%s / %s", pi.paused ? "paused   " : "", pos, dur);
+    snprintf(sub, sizeof sub, "%s  \xC2\xB7  %s", pi.artist, pi.album);
+    text(font(SEMI, 32), T()->text, MARGIN + 136, BAR_TOP + 26, 1100, pi.title);
+    text(font(REGULAR, 24), T()->dim, MARGIN + 136, BAR_TOP + 76, 1100, sub);
+    text_right(font(LIGHT, 32), T()->text, W - MARGIN, BAR_TOP + 26, times);
   } else {
-    text(g_font_m, C_DIM, MARGIN, by + 34, 0, "Nothing playing");
+    text(font(LIGHT, 32), T()->dim, MARGIN, BAR_TOP + 40, 0, "nothing playing");
+  }
+  text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116, hints);
+  draw_toast();
+}
+
+static void row_highlight(int x, int y, int w, int h, bool focused) {
+  if (focused)
+    grad(x, y, w, h);
+  else
+    fill(x, y, w, h, T()->panel);
+}
+
+/* -------------------------------------------------------------- collection */
+
+#define ARTIST_X MARGIN
+#define ARTIST_W 420
+#define ALBUM_X 560
+#define TILE 200
+#define TILE_GAP 26
+#define CELL_H 280
+#define SONG_X 1290
+#define SONG_W (W - MARGIN - SONG_X)
+
+static void column_title(int x, const char *label, int count, bool focused) {
+  char s[64];
+  snprintf(s, sizeof s, "%s  %d", label, count);
+  text(font(SEMI, 22), focused ? T()->a : T()->dim, x, LIST_TOP - 46, 0, s);
+}
+
+static void draw_collection(void) {
+  draw_pivots();
+
+  if (g_order_count == 0) {
+    const char *msg = sync_running() ? "getting your music ready..."
+                      : g_sync.phase == SYNC_ERROR ? "the library could not be read. open settings to try again."
+                                                   : "no MP3 or FLAC files here yet. open settings to choose a folder.";
+    text_center(font(LIGHT, 44), T()->dim, 500, msg);
+    draw_playbar("L1 / R1: sections     Options: settings");
+    return;
   }
 
-  text(g_font_s, C_DIM, MARGIN, 1022, W - 2 * MARGIN,
-       "Cross: open / play     Circle: back     Square: pause     L1 / R1: previous / next"
-       "     L2 / R2: seek     Triangle: sync     Options: shuffle     Touchpad: folder");
-
-  if (g_toast[0] && SDL_GetTicks() < g_toast_until) {
-    int tw = text_width(g_font_m, g_toast);
-    fill((W - tw) / 2 - 40, 780, tw + 80, 70, C_WARN);
-    text(g_font_m, C_BG, (W - tw) / 2, 792, 0, g_toast);
+  /* artists */
+  column_title(ARTIST_X, "ARTISTS", g_artist_count, g_col == 0);
+  for (int row = 0; row < ARTIST_ROWS; row++) {
+    int i = g_artist_scroll + row;
+    if (i > g_artist_count) break;
+    int  y   = LIST_TOP + row * 52;
+    bool sel = i == g_artist_sel;
+    if (sel) row_highlight(ARTIST_X - 14, y, ARTIST_W + 14, 48, g_col == 0);
+    SDL_Color c = sel && g_col == 0 ? T()->bg : T()->text;
+    text(font(sel ? REGULAR : LIGHT, 30), c, ARTIST_X, y + 2, ARTIST_W - 14,
+         i == 0 ? "all artists" : g_artists[i - 1].name);
   }
+
+  /* albums */
+  int first, count;
+  album_range(&first, &count);
+  column_title(ALBUM_X, "ALBUMS", count, g_col == 1);
+  SDL_Rect clip = {ALBUM_X - 12, LIST_TOP - 10, ALBUM_COLS * (TILE + TILE_GAP) + 12, LIST_BOTTOM - LIST_TOP + 10};
+  SDL_RenderSetClipRect(g_ren, &clip);
+  for (int i = g_album_scroll * ALBUM_COLS; i < count; i++) {
+    int row = i / ALBUM_COLS - g_album_scroll, col = i % ALBUM_COLS;
+    if (row > 2) break;
+    AlbumRow *al = &g_albums[first + i];
+    int       x = ALBUM_X + col * (TILE + TILE_GAP), y = LIST_TOP + row * CELL_H;
+    if (i == g_album_sel) row_highlight(x - 8, y - 8, TILE + 16, TILE + 16, g_col == 1);
+    draw_art(al->key, g_lib->tracks[al->tracks[0]].path, al->name, x, y, TILE);
+    text(font(REGULAR, 22), T()->text, x, y + TILE + 12, TILE, al->name);
+    text(font(LIGHT, 20), T()->dim, x, y + TILE + 40, TILE, al->artist);
+  }
+  SDL_RenderSetClipRect(g_ren, NULL);
+
+  /* songs */
+  AlbumRow *al = current_album();
+  column_title(SONG_X, "SONGS", al ? al->count : 0, g_col == 2);
+  for (int row = 0; al && row < SONG_ROWS; row++) {
+    int i = g_song_scroll + row;
+    if (i >= al->count) break;
+    const Track *t   = &g_lib->tracks[al->tracks[i]];
+    int          y   = LIST_TOP + row * 48;
+    bool         sel = i == g_song_sel;
+    if (sel) row_highlight(SONG_X - 14, y, SONG_W + 14, 44, g_col == 2);
+    SDL_Color c = sel && g_col == 2 ? T()->bg : T()->text;
+    char      no[16] = "";
+    if (t->track_no > 0) snprintf(no, sizeof no, "%d", t->track_no);
+    text_right(font(LIGHT, 24), sel && g_col == 2 ? T()->bg : T()->dim, SONG_X + 34, y + 5, no);
+    text(font(sel ? REGULAR : LIGHT, 26), c, SONG_X + 52, y + 3, SONG_W - 60, t->title);
+  }
+
+  draw_playbar("Cross: play     Square: pause     Triangle: shuffle all     L2 / R2: previous / next"
+               "     L1 / R1: sections");
+}
+
+static void collection_move(int dx, int dy) {
+  int first, count;
+  album_range(&first, &count);
+  if (g_col == 0) {
+    if (dy) {
+      int before = g_artist_sel;
+      g_artist_sel += dy;
+      clamp_selection();
+      if (g_artist_sel != before) g_album_sel = g_album_scroll = g_song_sel = g_song_scroll = 0;
+    } else if (dx > 0 && count > 0) {
+      g_col = 1;
+    }
+  } else if (g_col == 1) {
+    int before = g_album_sel;
+    if (dy) {
+      int next = g_album_sel + dy * ALBUM_COLS;
+      if (next >= count && g_album_sel / ALBUM_COLS < (count - 1) / ALBUM_COLS) next = count - 1;
+      if (next >= 0 && next < count) g_album_sel = next;
+    } else if (dx < 0) {
+      if (g_album_sel % ALBUM_COLS == 0)
+        g_col = 0;
+      else
+        g_album_sel--;
+    } else if (dx > 0) {
+      if (g_album_sel % ALBUM_COLS == ALBUM_COLS - 1 || g_album_sel == count - 1)
+        g_col = 2;
+      else
+        g_album_sel++;
+    }
+    if (g_album_sel != before) g_song_sel = g_song_scroll = 0;
+  } else {
+    if (dy)
+      g_song_sel += dy;
+    else if (dx < 0)
+      g_col = 1;
+  }
+  clamp_selection();
+}
+
+static void collection_play(void) {
+  if (g_col == 0) {
+    if (g_artist_sel == 0) {
+      play_tracks(g_order, g_order_count, 0, true);
+    } else {
+      ArtistRow *ar = &g_artists[g_artist_sel - 1];
+      int        n  = 0;
+      for (int i = 0; i < ar->count; i++) n += g_albums[ar->first + i].count;
+      play_tracks(g_albums[ar->first].tracks, n, 0, false);
+    }
+    return;
+  }
+  AlbumRow *al = current_album();
+  if (al) play_tracks(al->tracks, al->count, g_col == 2 ? g_song_sel : 0, false);
+}
+
+/* ------------------------------------------------------------- now playing */
+
+static const char *const g_viz_names[VIZ_COUNT] = {"zune", "winamp bars"};
+
+static void draw_progress(const PlayerInfo *pi, int x, int y, int w, SDL_Color fg, SDL_Color dim) {
+  char pos[32], dur[32];
+  fmt_time(pos, sizeof pos, pi->pos);
+  fmt_time(dur, sizeof dur, pi->dur);
+  fill(x, y, w, 6, (SDL_Color){70, 70, 78, 255});
+  if (pi->dur > 0) grad(x, y, (int)(w * (pi->pos / pi->dur)), 6);
+  text(font(LIGHT, 26), fg, x, y + 18, 0, pos);
+  text_right(font(LIGHT, 26), dim, x + w, y + 18, dur);
+}
+
+static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
+  /* a slowly drifting wall of the library's album covers */
+  const int tile = 240;
+  if (g_album_count > 0) {
+    Uint32 t      = SDL_GetTicks() / 50;
+    int    shift  = (int)(t % (Uint32)tile);
+    int    scroll = (int)(t / (Uint32)tile);
+    for (int row = 0; row < 5; row++)
+      for (int col = 0; col < 10; col++) {
+        int idx = (int)(((unsigned)(col + scroll) * 7u + (unsigned)row * 13u) % (unsigned)g_album_count);
+        AlbumRow    *al  = &g_albums[idx];
+        SDL_Texture *tex = art_get(al->key, g_lib->tracks[al->tracks[0]].path);
+        if (!tex) continue;
+        SDL_Rect dst = {col * tile - shift, row * tile - 60, tile, tile};
+        SDL_SetTextureAlphaMod(tex, 255);
+        SDL_RenderCopy(g_ren, tex, NULL, &dst);
+      }
+  }
+  SDL_Color veil = T()->bg;
+  veil.a = 205;
+  fill(0, 0, W, H, veil);
+
+  /* the artist's name, very large, sliding across */
+  char big[300];
+  lower(big, sizeof big, pi->artist);
+  TTF_Font *huge = font(LIGHT, 190);
+  int       bw   = text_width(huge, big) + 240;
+  if (bw > 240) {
+    int off = (int)((SDL_GetTicks() / 28) % (Uint32)bw);
+    for (int x = -off; x < W; x += bw) text_a(huge, T()->text, x, 90, 0, big, 70);
+  }
+
+  draw_art(key, pi->path, pi->album, MARGIN, 470, 400);
+  int tx = MARGIN + 450;
+  text(font(LIGHT, 84), T()->text, tx, 480, W - MARGIN - tx, pi->title);
+  text(font(REGULAR, 40), T()->a, tx, 610, W - MARGIN - tx, pi->artist);
+  text(font(LIGHT, 36), T()->dim, tx, 670, W - MARGIN - tx, pi->album);
+  draw_progress(pi, tx, 790, W - MARGIN - tx, T()->text, T()->dim);
+}
+
+static void draw_playing_bars(const PlayerInfo *pi, const char *key) {
+  const SDL_Color black = {0, 0, 0, 255}, fg = {235, 238, 240, 255}, dim = {150, 156, 164, 255};
+  fill(0, 0, W, H, black);
+
+  /* oscilloscope */
+  int          n;
+  const float *wave = viz_wave(&n);
+  SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+  SDL_SetRenderDrawColor(g_ren, 40, 230, 60, 255);
+  int px = 160, py = 140;
+  for (int i = 1; i < n; i++) {
+    int x = 160 + i * 1600 / n, y = 140 + (int)(wave[i] * 70.0f);
+    SDL_RenderDrawLine(g_ren, px, py, x, y);
+    SDL_RenderDrawLine(g_ren, px, py + 1, x, y + 1);
+    px = x, py = y;
+  }
+
+  /* spectrum: stacked segments, green to yellow to red, with falling caps */
+  const float *band = viz_bands(), *peak = viz_peaks();
+  const int    base = 760, height = 500, seg = 14, bar_w = 30, pitch = 40;
+  const int    segs = height / seg;
+  for (int b = 0; b < VIZ_BANDS; b++) {
+    int x   = 160 + b * pitch;
+    int lit = (int)(band[b] * (float)segs + 0.5f);
+    for (int s = 0; s < lit && s < segs; s++) {
+      float     f = (float)s / (float)segs;
+      SDL_Color c = f < 0.55f ? (SDL_Color){30, 220, 50, 255}
+                    : f < 0.8f ? (SDL_Color){235, 220, 40, 255}
+                               : (SDL_Color){240, 50, 40, 255};
+      fill(x, base - (s + 1) * seg + 3, bar_w, seg - 3, c);
+    }
+    int cap = (int)(peak[b] * (float)segs + 0.5f);
+    if (cap > segs) cap = segs;
+    if (cap > 0) fill(x, base - cap * seg - 4, bar_w, 4, (SDL_Color){200, 205, 215, 255});
+  }
+
+  draw_art(key, pi->path, pi->album, 160, 820, 170);
+  text(font(SEMI, 40), fg, 360, 822, 1400, pi->title);
+  char sub[600];
+  snprintf(sub, sizeof sub, "%s  \xC2\xB7  %s", pi->artist, pi->album);
+  text(font(LIGHT, 30), dim, 360, 880, 1400, sub);
+  draw_progress(pi, 360, 944, 1400, fg, dim);
+}
+
+static void draw_playing(void) {
+  PlayerInfo pi;
+  player_info(&pi);
+  if (!pi.active) {
+    draw_pivots();
+    text_center(font(LIGHT, 44), T()->dim, 500, "nothing playing. pick something in the collection.");
+    draw_playbar("L1 / R1: sections");
+    return;
+  }
+  char key[24];
+  album_key(pi.artist, pi.album, key, sizeof key);
+  if (g_settings.visualizer == VIZ_BARS)
+    draw_playing_bars(&pi, key);
+  else
+    draw_playing_zune(&pi, key);
+
+  char hint[200];
+  snprintf(hint, sizeof hint, "visualizer: %s (up / down)     left / right: seek     Circle: back",
+           g_viz_names[g_settings.visualizer]);
+  text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
+  if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
+  draw_toast();
+}
+
+/* ---------------------------------------------------------------- settings */
+
+enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VIZ, SET_THEME, SET_ART, SET_UPDATE, SET_SIGNOUT, SET_COUNT };
+
+static void draw_settings(void) {
+  draw_pivots();
+  bool local = g_settings.source == SOURCE_LOCAL;
+  for (int i = 0; i < SET_COUNT; i++) {
+    const char *label = "", *hint = "";
+    char        value[600] = "";
+    switch (i) {
+    case SET_SOURCE:
+      label = "music source";
+      snprintf(value, sizeof value, "%s", local ? "this console" : "google drive");
+      hint = "where the music comes from";
+      break;
+    case SET_FOLDER:
+      label = "music folder";
+      snprintf(value, sizeof value, "%s",
+               local ? (g_settings.local_path[0] ? g_settings.local_path : "not chosen")
+                     : (g_settings.chosen ? g_settings.root_path : "not chosen"));
+      hint = "choose a different folder";
+      break;
+    case SET_SYNC:
+      label = local ? "rescan folder" : "sync now";
+      sync_summary(value, sizeof value);
+      hint = local ? "look for new and removed files" : "fetch new music from google drive";
+      break;
+    case SET_VIZ:
+      label = "visualizer";
+      snprintf(value, sizeof value, "%s", g_viz_names[g_settings.visualizer]);
+      hint = "shown on the now playing screen";
+      break;
+    case SET_THEME:
+      label = "theme";
+      snprintf(value, sizeof value, "%s", T()->name);
+      hint = "accent colours";
+      break;
+    case SET_ART:
+      label = "album artwork";
+      snprintf(value, sizeof value, "%s", local ? "from the files, then cover.jpg beside them"
+                                                : "from the pictures inside the files");
+      hint = "press to rebuild the artwork cache";
+      break;
+    case SET_UPDATE:
+      label = "software update";
+      snprintf(value, sizeof value, "%s", update_text());
+      hint = "new versions come from the project's github releases";
+      break;
+    case SET_SIGNOUT:
+      label = "google account";
+      snprintf(value, sizeof value, "%s",
+               !g_configured ? "not set up" : auth_state() == AUTH_OK ? "signed in" : "signed out");
+      hint = "press to sign out";
+      break;
+    }
+    int  y   = LIST_TOP + i * 76;
+    bool sel = i == g_set_sel;
+    if (sel) grad(MARGIN - 14, y, 8, 66);
+    text(font(sel ? REGULAR : LIGHT, 38), T()->text, MARGIN + 14, y, 560, label);
+    text(font(REGULAR, 30), sel ? T()->a : T()->dim, 700, y + 6, W - MARGIN - 700, value);
+    if (sel) text(font(LIGHT, 22), T()->dim, 700, y + 46, W - MARGIN - 700, hint);
+  }
+  char about[200];
+  snprintf(about, sizeof about, APP_NAME " " APP_VERSION "     %d artists   %d albums   %d songs",
+           g_artist_count, g_album_count, g_order_count);
+  text(font(LIGHT, 22), T()->dim, MARGIN, LIST_BOTTOM - 14, 0, about);
+  draw_playbar("Cross: change     L1 / R1: sections");
+}
+
+static void settings_activate(void) {
+  bool local = g_settings.source == SOURCE_LOCAL;
+  switch (g_set_sel) {
+  case SET_SOURCE:
+    g_settings.source = local ? SOURCE_DRIVE : SOURCE_LOCAL;
+    settings_save();
+    ensure_source();
+    break;
+  case SET_FOLDER:
+    if (!local && (!g_configured || auth_state() != AUTH_OK))
+      ensure_source();
+    else
+      open_picker(local);
+    break;
+  case SET_SYNC:
+    if (sync_running())
+      toast("Already working on it.");
+    else
+      sync_start();
+    break;
+  case SET_VIZ:
+    g_settings.visualizer = (g_settings.visualizer + 1) % VIZ_COUNT;
+    settings_save();
+    break;
+  case SET_THEME:
+    g_settings.theme = (g_settings.theme + 1) % THEME_COUNT;
+    settings_save();
+    break;
+  case SET_ART:
+    art_clear_cache();
+    toast("Artwork will be rebuilt.");
+    break;
+  case SET_UPDATE:
+    update_activate();
+    break;
+  case SET_SIGNOUT:
+    if (auth_state() == AUTH_OK) {
+      sync_stop();
+      auth_signout();
+      g_was_signed = false;
+      if (!local) auth_start_signin();
+      toast("Signed out of Google.");
+    }
+    break;
+  }
+}
+
+/* -------------------------------------------------- setup, sign-in, picker */
+
+static void draw_setup(void) {
+  draw_wordmark();
+  text(font(LIGHT, 84), T()->text, MARGIN - 4, 70, 0, "welcome");
+  text(font(LIGHT, 40), T()->text, MARGIN, 330, 0, "Google Drive is not set up on this console yet.");
+  text(font(LIGHT, 30), T()->dim, MARGIN, 410, 0,
+       "It needs a config.json with client_id, client_secret and redirect_uri (see the README).");
+  text(font(LIGHT, 30), T()->dim, MARGIN, 460, 0, "Copy it into the GuZic folder and start GuZic again.");
+  text(font(REGULAR, 34), T()->a, MARGIN, 600, 0, "Options: play music from a folder on this console instead");
+}
+
+static void draw_signin(void) {
+  draw_wordmark();
+  text(font(LIGHT, 84), T()->text, MARGIN - 4, 70, 0, "sign in");
+  if (auth_state() != AUTH_WAITING) {
+    text(font(LIGHT, 44), T()->b, MARGIN, 380, 0, "Sign-in could not start");
+    text(font(LIGHT, 32), T()->dim, MARGIN, 460, 0, auth_error());
+    text(font(REGULAR, 28), T()->dim, MARGIN, 560, 0, "Cross: try again     Options: use a folder on this console");
+    return;
+  }
+  const char *url = auth_signin_url();
+  uint8_t     qr[qrcodegen_BUFFER_LEN_MAX], tmp[qrcodegen_BUFFER_LEN_MAX];
+  if (qrcodegen_encodeText(url, tmp, qr, qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
+                           qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true)) {
+    int             size = qrcodegen_getSize(qr), quiet = 4;
+    int             cell = 520 / (size + quiet * 2);
+    int             side = cell * (size + quiet * 2);
+    int             x0 = MARGIN + 8, y0 = 300;
+    const SDL_Color white = {255, 255, 255, 255}, black = {0, 0, 0, 255};
+    grad(x0 - 8, y0 - 8, side + 16, side + 16);
+    fill(x0, y0, side, side, white);
+    for (int y = 0; y < size; y++)
+      for (int x = 0; x < size; x++)
+        if (qrcodegen_getModule(qr, x, y))
+          fill(x0 + (x + quiet) * cell, y0 + (y + quiet) * cell, cell, cell, black);
+  }
+  int tx = 760;
+  text(font(LIGHT, 48), T()->text, tx, 300, 0, "Sign in with Google");
+  text(font(LIGHT, 32), T()->dim, tx, 400, 0, "1.  Connect your phone to the same Wi-Fi as this console.");
+  text(font(LIGHT, 32), T()->dim, tx, 456, 0, "2.  Scan the code with your phone's camera.");
+  text(font(LIGHT, 32), T()->dim, tx, 512, 0, "3.  Choose your Google account and allow read access.");
+  text(font(LIGHT, 26), T()->dim, tx, 620, 0, "Or open this address on your phone:");
+  text(font(REGULAR, 32), T()->a, tx, 660, 0, url);
+  text(font(LIGHT, 26), T()->dim, tx, 780, 0, "GuZic only ever reads from your Drive.");
+  text(font(REGULAR, 24), T()->dim, tx, 840, 0, "Options: use a folder on this console instead");
+}
+
+static void draw_pick(void) {
+  char path[700];
+  picker_path(path, sizeof path);
+  bool local = picker_is_local();
+  draw_wordmark();
+  text(font(LIGHT, 84), T()->text, MARGIN - 4, 70, 0, "music folder");
+  text(font(REGULAR, 26), T()->a, MARGIN, 200, W - 2 * MARGIN, path);
+
+  int n = picker_count();
+  if (picker_loading()) {
+    text_center(font(LIGHT, 40), T()->dim, 500, "reading google drive...");
+  } else if (picker_error()[0]) {
+    text_center(font(LIGHT, 40), T()->b, 470, picker_error());
+    text_center(font(REGULAR, 26), T()->dim, 540, "Cross: try again");
+  } else if (n == 0) {
+    text_center(font(LIGHT, 40), T()->dim, 500, "no folders inside this one");
+  }
+  for (int row = 0; row < PICK_ROWS; row++) {
+    int i = g_pick_scroll + row;
+    if (i >= n) break;
+    int  y   = LIST_TOP + row * 60;
+    bool sel = i == g_pick_sel;
+    if (sel) grad(MARGIN - 14, y, W - 2 * MARGIN + 28, 54);
+    text(font(sel ? REGULAR : LIGHT, 34), sel ? T()->bg : T()->text, MARGIN + 6, y + 2,
+         W - 2 * MARGIN - 20, picker_name(i));
+  }
+
+  fill(0, BAR_TOP, W, H - BAR_TOP, T()->panel);
+  char        use[800];
+  const char *leaf = strrchr(path, '/');
+  if (picker_current_id()[0])
+    snprintf(use, sizeof use, "Triangle: use \"%s\"",
+             local ? (leaf && leaf[1] ? leaf + 1 : path) : (leaf && leaf[1] ? leaf + 2 : path));
+  else
+    snprintf(use, sizeof use, "%s", local ? "Open a folder, then press Triangle to use it"
+                                          : "Triangle: use my whole Drive");
+  text(font(SEMI, 32), T()->text, MARGIN, BAR_TOP + 26, W - 2 * MARGIN, use);
+  text(font(LIGHT, 24), T()->dim, MARGIN, BAR_TOP + 76, W - 2 * MARGIN,
+       "MP3 and FLAC files in the chosen folder, and in the folders inside it, become your library.");
+  text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116,
+             "Cross: open folder     Circle: back     Triangle: choose");
+  draw_toast();
 }
 
 /* ------------------------------------------------------------------- input */
 
 typedef enum {
-  ACT_NONE, ACT_UP, ACT_DOWN, ACT_PAGE_UP, ACT_PAGE_DOWN, ACT_OK, ACT_BACK,
-  ACT_PAUSE, ACT_PREV, ACT_NEXT, ACT_SYNC, ACT_SHUFFLE, ACT_SEEK_BACK, ACT_SEEK_FWD,
-  ACT_FOLDER
+  ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_PAUSE, ACT_SHUFFLE,
+  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ
 } Action;
 
 static Action key_action(SDL_Keycode k) {
   switch (k) {
-  case SDLK_UP:        return ACT_UP;
-  case SDLK_DOWN:      return ACT_DOWN;
-  case SDLK_PAGEUP:    return ACT_PAGE_UP;
-  case SDLK_PAGEDOWN:  return ACT_PAGE_DOWN;
-  case SDLK_RETURN:    return ACT_OK;
-  case SDLK_BACKSPACE: return ACT_BACK;
-  case SDLK_SPACE:     return ACT_PAUSE;
+  case SDLK_UP:           return ACT_UP;
+  case SDLK_DOWN:         return ACT_DOWN;
+  case SDLK_LEFT:         return ACT_LEFT;
+  case SDLK_RIGHT:        return ACT_RIGHT;
+  case SDLK_RETURN:       return ACT_OK;
+  case SDLK_BACKSPACE:    return ACT_BACK;
+  case SDLK_SPACE:        return ACT_PAUSE;
+  case SDLK_r:            return ACT_SHUFFLE;
   case SDLK_LEFTBRACKET:  return ACT_PREV;
   case SDLK_RIGHTBRACKET: return ACT_NEXT;
-  case SDLK_LEFT:      return ACT_SEEK_BACK;
-  case SDLK_RIGHT:     return ACT_SEEK_FWD;
-  case SDLK_s:         return ACT_SYNC;
-  case SDLK_r:         return ACT_SHUFFLE;
-  case SDLK_f:         return ACT_FOLDER;
-  default:             return ACT_NONE;
+  case SDLK_TAB:          return ACT_PIVOT_NEXT;
+  case SDLK_o:            return ACT_OPTIONS;
+  case SDLK_v:            return ACT_VIZ;
+  default:                return ACT_NONE;
   }
 }
 
@@ -554,33 +1060,44 @@ static Action button_action(Uint8 b) {
   switch (b) {
   case SDL_CONTROLLER_BUTTON_DPAD_UP:       return ACT_UP;
   case SDL_CONTROLLER_BUTTON_DPAD_DOWN:     return ACT_DOWN;
-  case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     return ACT_PAGE_UP;
-  case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    return ACT_PAGE_DOWN;
+  case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     return ACT_LEFT;
+  case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    return ACT_RIGHT;
   case SDL_CONTROLLER_BUTTON_A:             return ACT_OK;
   case SDL_CONTROLLER_BUTTON_B:             return ACT_BACK;
   case SDL_CONTROLLER_BUTTON_X:             return ACT_PAUSE;
-  case SDL_CONTROLLER_BUTTON_Y:             return ACT_SYNC;
-  case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return ACT_PREV;
-  case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return ACT_NEXT;
-  case SDL_CONTROLLER_BUTTON_START:         return ACT_SHUFFLE;
+  case SDL_CONTROLLER_BUTTON_Y:             return ACT_SHUFFLE;
+  case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return ACT_PIVOT_PREV;
+  case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return ACT_PIVOT_NEXT;
+  case SDL_CONTROLLER_BUTTON_START:         return ACT_OPTIONS;
   case SDL_CONTROLLER_BUTTON_TOUCHPAD:
-  case SDL_CONTROLLER_BUTTON_BACK:          return ACT_FOLDER;
+  case SDL_CONTROLLER_BUTTON_BACK:          return ACT_VIZ;
   default:                                  return ACT_NONE;
   }
 }
 
+static void cycle_viz(int delta) {
+  g_settings.visualizer = (g_settings.visualizer + delta + VIZ_COUNT) % VIZ_COUNT;
+  settings_save();
+}
+
 static void do_action(Action a) {
+  if (a == ACT_NONE) return;
   Screen scr = current_screen();
-  if (scr == SCR_SIGNIN) {
-    if (a == ACT_OK && auth_state() != AUTH_WAITING) auth_start_signin();
+
+  if (scr == SCR_SETUP || scr == SCR_SIGNIN) {
+    if (a == ACT_OPTIONS)
+      use_local_source();
+    else if (a == ACT_OK && scr == SCR_SIGNIN && auth_state() != AUTH_WAITING)
+      auth_start_signin();
     return;
   }
+
   if (scr == SCR_PICK) {
     switch (a) {
-    case ACT_UP:        pick_move(-1); break;
-    case ACT_DOWN:      pick_move(1); break;
-    case ACT_PAGE_UP:   pick_move(-(LIST_ROWS - 1)); break;
-    case ACT_PAGE_DOWN: pick_move(LIST_ROWS - 1); break;
+    case ACT_UP:    pick_move(-1); break;
+    case ACT_DOWN:  pick_move(1); break;
+    case ACT_LEFT:  pick_move(-PICK_ROWS); break;
+    case ACT_RIGHT: pick_move(PICK_ROWS); break;
     case ACT_OK:
       if (picker_error()[0])
         picker_retry();
@@ -592,61 +1109,93 @@ static void do_action(Action a) {
       if (picker_loading()) break;
       if (picker_up())
         g_pick_sel = g_pick_scroll = 0;
-      else if (g_settings.chosen)
-        g_picking = false; /* leave the picker without changing anything */
+      else
+        pick_cancel();
       break;
-    case ACT_SYNC: pick_choose(); break;
+    case ACT_SHUFFLE: pick_choose(); break; /* Triangle */
     default: break;
     }
     return;
   }
-  if (scr != SCR_BROWSE) return;
 
+  /* everywhere in the main screens */
   switch (a) {
-  case ACT_UP:        move_sel(-1); break;
-  case ACT_DOWN:      move_sel(1); break;
-  case ACT_PAGE_UP:   move_sel(-LIST_ROWS); break;
-  case ACT_PAGE_DOWN: move_sel(LIST_ROWS); break;
-  case ACT_OK:        activate(); break;
-  case ACT_BACK:      go_up(); break;
-  case ACT_PAUSE:     player_toggle_pause(); break;
-  case ACT_PREV:      player_prev(); break;
-  case ACT_NEXT:      player_next(); break;
-  case ACT_SEEK_BACK: player_seek_rel(-10); break;
-  case ACT_SEEK_FWD:  player_seek_rel(10); break;
-  case ACT_SHUFFLE:   play_shuffled(); break;
-  case ACT_FOLDER:
-    g_picking = true;
-    open_picker();
-    break;
-  case ACT_SYNC:
-    if (sync_running())
-      toast("Sync is already running.");
-    else
-      sync_start();
-    break;
+  case ACT_PAUSE:      player_toggle_pause(); return;
+  case ACT_PREV:       player_prev(); return;
+  case ACT_NEXT:       player_next(); return;
+  case ACT_SHUFFLE:    play_tracks(g_order, g_order_count, 0, true); return;
+  case ACT_PIVOT_PREV: g_pivot = (g_pivot + PIVOT_COUNT - 1) % PIVOT_COUNT; return;
+  case ACT_PIVOT_NEXT: g_pivot = (g_pivot + 1) % PIVOT_COUNT; return;
+  case ACT_OPTIONS:    g_pivot = g_pivot == PIVOT_SETTINGS ? PIVOT_COLLECTION : PIVOT_SETTINGS; return;
+  case ACT_VIZ:        cycle_viz(1); return;
   default: break;
+  }
+
+  if (scr == SCR_COLLECTION) {
+    switch (a) {
+    case ACT_UP:    collection_move(0, -1); break;
+    case ACT_DOWN:  collection_move(0, 1); break;
+    case ACT_LEFT:  collection_move(-1, 0); break;
+    case ACT_RIGHT: collection_move(1, 0); break;
+    case ACT_OK:    collection_play(); break;
+    case ACT_BACK:
+      if (g_col > 0) g_col--;
+      break;
+    default: break;
+    }
+  } else if (scr == SCR_PLAYING) {
+    switch (a) {
+    case ACT_UP:    cycle_viz(-1); break;
+    case ACT_DOWN:  cycle_viz(1); break;
+    case ACT_LEFT:  player_seek_rel(-10); break;
+    case ACT_RIGHT: player_seek_rel(10); break;
+    case ACT_OK:    player_toggle_pause(); break;
+    case ACT_BACK:  g_pivot = PIVOT_COLLECTION; break;
+    default: break;
+    }
+  } else if (scr == SCR_SETTINGS) {
+    switch (a) {
+    case ACT_UP:
+      if (g_set_sel > 0) g_set_sel--;
+      break;
+    case ACT_DOWN:
+      if (g_set_sel < SET_COUNT - 1) g_set_sel++;
+      break;
+    case ACT_OK:
+    case ACT_RIGHT: settings_activate(); break;
+    case ACT_BACK:  g_pivot = PIVOT_COLLECTION; break;
+    default: break;
+    }
   }
 }
 
 /* -------------------------------------------------------------------- main */
 
-static TTF_Font *load_font(const char *file, int size) {
-  char path[700];
-  snprintf(path, sizeof path, "%s/%s", g_cfg.assets_dir, file);
-  TTF_Font *f = TTF_OpenFont(path, size);
-  if (!f) log_msg("font: cannot load %s: %s", path, TTF_GetError());
-  return f;
+static Action script_action(char c) {
+  switch (c) {
+  case 'U': return ACT_UP;
+  case 'D': return ACT_DOWN;
+  case 'L': return ACT_LEFT;
+  case 'R': return ACT_RIGHT;
+  case 'X': return ACT_OK;
+  case 'B': return ACT_BACK;
+  case 'N': return ACT_PIVOT_NEXT;
+  case 'P': return ACT_PIVOT_PREV;
+  case 'O': return ACT_OPTIONS;
+  case 'T': return ACT_SHUFFLE;
+  case 'V': return ACT_VIZ;
+  default:  return ACT_NONE;
+  }
 }
 
 int main(int argc, char *argv[]) {
 #ifdef DT_APP
   /* As its own app: read-only files come from the app's folder (/app0), and
      everything writable lives beside the config in /data/homebrew. */
-  const char *config_path = "/data/homebrew/DriveTunes/config.json";
+  const char *config_path = "/data/homebrew/GuZic/config.json";
   snprintf(g_cfg.assets_dir, sizeof g_cfg.assets_dir, "/app0/assets");
-  snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "/data/homebrew/DriveTunes/data");
-  make_dir("/data/homebrew/DriveTunes");
+  snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "/data/homebrew/GuZic/data");
+  make_dir("/data/homebrew/GuZic");
   argc = 1; /* the system's launch arguments are not ours */
 #else
   const char *config_path = "config.json";
@@ -654,7 +1203,8 @@ int main(int argc, char *argv[]) {
   snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "data");
 #endif
   bool        windowed = false;
-  const char *selftest = NULL; /* developer aid: drive the UI, save a BMP, exit */
+  const char *selftest = NULL; /* developer aid: play a script, save a BMP, exit */
+  const char *script   = "";
 
   for (int i = 1; i < argc; i++) {
     const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -668,9 +1218,10 @@ int main(int argc, char *argv[]) {
       windowed = true;
     else if (!strcmp(argv[i], "--selftest") && v)
       selftest = argv[++i];
+    else if (!strcmp(argv[i], "--script") && v)
+      script = argv[++i];
     else {
-      fprintf(stderr,
-              "usage: %s [--assets DIR] [--data DIR] [--config FILE] [--windowed]\n", argv[0]);
+      fprintf(stderr, "usage: %s [--assets DIR] [--data DIR] [--config FILE] [--windowed]\n", argv[0]);
       return 2;
     }
   }
@@ -678,9 +1229,10 @@ int main(int argc, char *argv[]) {
   signal(SIGPIPE, SIG_IGN); /* a launcher relaying our output may hang up */
   make_dir(g_cfg.data_dir);
   log_open();
-  log_msg(APP_NAME " starting (assets=%s data=%s)", g_cfg.assets_dir, g_cfg.data_dir);
+  log_msg(APP_NAME " " APP_VERSION " starting (assets=%s data=%s)", g_cfg.assets_dir, g_cfg.data_dir);
   g_configured = config_load(config_path);
   if (!g_configured) log_msg("config: %s is missing or incomplete", config_path);
+  settings_load();
 
   SDL_SetMainReady();
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER | SDL_INIT_AUDIO |
@@ -692,7 +1244,6 @@ int main(int argc, char *argv[]) {
     log_msg("TTF_Init failed: %s", TTF_GetError());
     return 1;
   }
-
   g_win = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                            windowed ? 1280 : W, windowed ? 720 : H,
                            windowed ? SDL_WINDOW_RESIZABLE : 0);
@@ -710,34 +1261,32 @@ int main(int argc, char *argv[]) {
   }
   SDL_RenderSetLogicalSize(g_ren, W, H);
 
-  g_font_s = load_font("DejaVuSans.ttf", 26);
-  g_font_m = load_font("DejaVuSans.ttf", 34);
-  g_font_b = load_font("DejaVuSans-Bold.ttf", 36);
-  g_font_l = load_font("DejaVuSans-Bold.ttf", 52);
-
   srand((unsigned)time(NULL));
   http_init();
   player_init();
+  art_init(g_ren);
 
-  if (g_configured) {
-    settings_load();
-    g_lib = lib_load();
-    build_view("");
-    if (auth_load())
-      after_signin();
-    else
-      auth_start_signin();
-  }
+  g_lib = lib_load();
+  build_index();
+  if (g_settings.source == SOURCE_DRIVE && g_configured) auth_load();
+  g_was_signed = auth_state() == AUTH_OK;
+  ensure_source();
+  update_check(); /* quietly, so a new version can be announced */
+  bool update_told = false;
 
-  bool     running     = true;
-  bool     was_signed  = auth_state() == AUTH_OK;
-  Action   held        = ACT_NONE;
-  uint32_t held_next   = 0;
-  int      last_phase  = g_sync.phase;
+  bool     running    = true;
+  Action   held       = ACT_NONE;
+  uint32_t held_next  = 0;
+  int      last_phase = g_sync.phase, last_done = g_sync.done;
+  size_t   script_pos = 0, script_len = strlen(script);
+  uint32_t shot_frame = 0;
 
   while (running) {
+    PlayerInfo now;
+    player_info(&now);
+    bool      lively = current_screen() == SCR_PLAYING && now.active;
     SDL_Event ev;
-    bool      have = SDL_WaitEventTimeout(&ev, 50);
+    bool      have = SDL_WaitEventTimeout(&ev, lively ? 16 : 50);
     while (have) {
       switch (ev.type) {
       case SDL_QUIT:
@@ -753,7 +1302,7 @@ int main(int argc, char *argv[]) {
       case SDL_CONTROLLERBUTTONDOWN: {
         Action a = button_action(ev.cbutton.button);
         do_action(a);
-        if (a == ACT_UP || a == ACT_DOWN || a == ACT_PAGE_UP || a == ACT_PAGE_DOWN) {
+        if (a == ACT_UP || a == ACT_DOWN || a == ACT_LEFT || a == ACT_RIGHT) {
           held      = a;
           held_next = SDL_GetTicks() + 400;
         }
@@ -762,69 +1311,82 @@ int main(int argc, char *argv[]) {
       case SDL_CONTROLLERBUTTONUP:
         if (button_action(ev.cbutton.button) == held) held = ACT_NONE;
         break;
-      case SDL_CONTROLLERAXISMOTION:
-        /* Triggers arrive as axes; treat a firm press as one seek step. */
-        if (ev.caxis.value > 24000) {
-          static uint32_t last;
-          if (SDL_GetTicks() - last > 250) {
-            if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT) do_action(ACT_SEEK_BACK);
-            if (ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) do_action(ACT_SEEK_FWD);
-            last = SDL_GetTicks();
-          }
-        }
+      case SDL_CONTROLLERAXISMOTION: {
+        /* Triggers arrive as axes: L2 / R2 are previous / next track. */
+        static bool down[2];
+        int         which = ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 0
+                            : ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT ? 1 : -1;
+        if (which < 0) break;
+        bool pressed = ev.caxis.value > 20000;
+        if (pressed && !down[which]) do_action(which ? ACT_NEXT : ACT_PREV);
+        if (pressed || ev.caxis.value < 8000) down[which] = pressed;
         break;
+      }
       }
       have = SDL_PollEvent(&ev);
     }
 
     if (held != ACT_NONE && SDL_GetTicks() >= held_next) {
       do_action(held);
-      held_next = SDL_GetTicks() + 70;
+      held_next = SDL_GetTicks() + 80;
     }
 
     /* React to background work. */
     bool signed_in = auth_state() == AUTH_OK;
-    if (signed_in && !was_signed) {
+    if (signed_in && !g_was_signed) {
       auth_stop();
-      after_signin();
+      if (g_settings.source == SOURCE_DRIVE) ensure_source();
     }
-    if (!signed_in && was_signed && g_configured) {
+    if (!signed_in && g_was_signed && g_configured && g_settings.source == SOURCE_DRIVE) {
       toast("Google sign-in expired.");
       auth_start_signin();
     }
-    was_signed = signed_in;
+    g_was_signed = signed_in;
 
     Library *fresh = sync_take_library();
     if (fresh) {
       lib_free(g_lib);
       g_lib = fresh;
-      build_view(NULL);
-      clamp_scroll();
-    } else if (g_view_done != g_sync.done || last_phase != g_sync.phase) {
-      build_view(NULL);
-      clamp_scroll();
+      build_index();
+    } else if (last_phase != g_sync.phase || (last_done != g_sync.done && g_frame % 40 == 0)) {
+      build_index();
     }
     last_phase = g_sync.phase;
+    if (g_frame % 40 == 0) last_done = g_sync.done;
+
+    if (!update_told && update_state() == UPDATE_AVAILABLE) {
+      toast("A new version of GuZic is ready in settings.");
+      update_told = true;
+    }
 
     g_frame++;
-    SDL_SetRenderDrawColor(g_ren, C_BG.r, C_BG.g, C_BG.b, 255);
-    SDL_RenderClear(g_ren);
+    art_pump();
+    viz_update();
+    fill(0, 0, W, H, T()->bg);
     switch (current_screen()) {
-    case SCR_SETUP:  draw_setup(); break;
-    case SCR_SIGNIN: draw_signin(); break;
-    case SCR_PICK:   draw_pick(); break;
-    case SCR_BROWSE: draw_browse(); break;
+    case SCR_SETUP:      draw_setup(); break;
+    case SCR_SIGNIN:     draw_signin(); break;
+    case SCR_PICK:       draw_pick(); break;
+    case SCR_COLLECTION: draw_collection(); break;
+    case SCR_PLAYING:    draw_playing(); break;
+    case SCR_SETTINGS:   draw_settings(); break;
     }
+
     if (selftest) {
-      if (g_frame == 20 || g_frame == 30 || g_frame == 40) do_action(ACT_OK);
-      if (g_frame == 70) {
+      /* one scripted button every 6 frames once things have settled, then a
+         screenshot a little after the last one */
+      if (g_frame >= 30 && g_frame % 6 == 0 && script_pos < script_len)
+        do_action(script_action(script[script_pos++]));
+      if (script_pos >= script_len && !shot_frame) shot_frame = g_frame + 45;
+      if (shot_frame && g_frame >= shot_frame) {
         SDL_Surface *shot = SDL_CreateRGBSurfaceWithFormat(0, W, H, 24, SDL_PIXELFORMAT_BGR24);
         SDL_RenderReadPixels(g_ren, NULL, SDL_PIXELFORMAT_BGR24, shot->pixels, shot->pitch);
         SDL_SaveBMP(shot, selftest);
         SDL_FreeSurface(shot);
         PlayerInfo pi;
         player_info(&pi);
-        log_msg("selftest: active=%d title=%s pos=%.2f dur=%.2f", pi.active, pi.title, pi.pos, pi.dur);
+        log_msg("selftest: artists=%d albums=%d songs=%d active=%d title=%s artist=%s pos=%.2f",
+                g_artist_count, g_album_count, g_order_count, pi.active, pi.title, pi.artist, pi.pos);
         running = false;
       }
     }
@@ -834,8 +1396,10 @@ int main(int argc, char *argv[]) {
   log_msg("shutting down");
   auth_stop();
   picker_close();
+  update_shutdown();
   sync_stop();
   player_shutdown();
+  art_shutdown();
   TTF_Quit();
   SDL_Quit();
   return 0;

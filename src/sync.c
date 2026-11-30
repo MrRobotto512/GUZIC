@@ -1,9 +1,14 @@
 /*
- * Mirrors the Drive music library to local storage.
+ * Builds the library from the chosen source.
  *
- * One query lists every folder and audio file the account can see; folder
- * paths are rebuilt from the parent links. Missing files are then downloaded
- * one at a time into <data>/music/<file id>.<ext>.
+ * Google Drive: one query lists every folder and audio file the account can
+ * see; folder paths are rebuilt from the parent links, and missing files are
+ * downloaded one at a time into <data>/music/<file id>.<ext>.
+ *
+ * Local folder: the folder is walked for MP3 and FLAC files, which are played
+ * where they are.
+ *
+ * Either way each file's tags are read once and kept in the library index.
  */
 #include "app.h"
 
@@ -12,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 
 #include <SDL.h>
 
@@ -26,11 +33,13 @@ static SDL_Thread   *g_thread;
 static SDL_mutex    *g_lock;
 static Library      *g_pending;
 static volatile bool g_running;
+static Uint32        g_last_publish;
 
 typedef struct {
-  char  id[64];
-  char  parent[64];
-  char *name;
+  char    id[64];
+  char    parent[64];
+  char   *name;
+  int64_t size;
 } Node;
 
 typedef struct {
@@ -71,7 +80,49 @@ static void fail(const char *msg) {
   g_sync.phase = SYNC_ERROR;
 }
 
-/* GET with one retry on a fresh token if Google answers 401. */
+/* Hands the UI a copy of the library as it stands. */
+static void publish(const Library *lib) {
+  Library *copy = lib_clone(lib);
+  SDL_LockMutex(g_lock);
+  lib_free(g_pending);
+  g_pending = copy;
+  SDL_UnlockMutex(g_lock);
+  g_last_publish = SDL_GetTicks();
+}
+
+/* Tags read on an earlier run are kept, so files are only scanned once. */
+static void carry_over(Library *lib) {
+  Library *old = lib_load();
+  if (!old) return;
+  lib_sort_by_id(old);
+  for (int i = 0; i < lib->count; i++) {
+    Track       *t = &lib->tracks[i];
+    const Track *o = lib_find(old, t->id);
+    if (o && o->scanned && o->size == t->size) {
+      Tags tags = {0};
+      snprintf(tags.title, sizeof tags.title, "%s", o->title);
+      snprintf(tags.artist, sizeof tags.artist, "%s", o->artist);
+      snprintf(tags.album, sizeof tags.album, "%s", o->album);
+      tags.track = o->track_no;
+      tags.disc  = o->disc_no;
+      track_set_tags(t, &tags);
+    }
+  }
+  lib_free(old);
+}
+
+/* Reads tags of files that are present but not yet scanned. */
+static void scan_present(Library *lib) {
+  for (int i = 0; i < lib->count && !g_sync.cancel; i++) {
+    Track *t = &lib->tracks[i];
+    if (t->scanned || !track_is_local(t)) continue;
+    track_scan(t);
+    if (SDL_GetTicks() - g_last_publish > 3000) publish(lib);
+  }
+}
+
+/* ------------------------------------------------------------ Google Drive */
+
 long drive_get(const char *url, Buf *out) {
   char token[2048];
   out->data = NULL;
@@ -87,7 +138,7 @@ long drive_get(const char *url, Buf *out) {
   return code;
 }
 
-static bool list_drive(Nodes *folders, Nodes *files, Library *sizes) {
+static bool list_drive(Nodes *folders, Nodes *files) {
   char *q = http_escape("trashed=false and (mimeType='" FOLDER_MIME
                         "' or mimeType contains 'audio/')");
   char *fields = http_escape("nextPageToken,files(id,name,mimeType,parents,size)");
@@ -145,11 +196,8 @@ static bool list_drive(Nodes *folders, Nodes *files, Library *sizes) {
       const cJSON *p0 = cJSON_GetArrayItem(parents, 0);
       if (cJSON_IsString(p0) && safe_id(p0->valuestring))
         snprintf(x->parent, sizeof x->parent, "%s", p0->valuestring);
-
       if (!is_folder) {
-        /* Sizes ride along in a scratch library, index-aligned with `files`. */
-        lib_add(sizes, x->id, "", "",
-                cJSON_IsString(size) ? strtoll(size->valuestring, NULL, 10) : 0);
+        x->size       = cJSON_IsString(size) ? strtoll(size->valuestring, NULL, 10) : 0;
         g_sync.listed = files->n;
       }
     }
@@ -189,7 +237,7 @@ static bool build_dir(const Nodes *folders, const char *parent, const char *root
   return inside;
 }
 
-/* Applies the optional root_folder filter; returns false to skip the track. */
+/* config.json's root_folder: the older, name-based way to limit the sync. */
 static bool under_root(char *dir) {
   const char *root = g_cfg.root_folder;
   size_t      n    = strlen(root);
@@ -199,7 +247,7 @@ static bool under_root(char *dir) {
   return true;
 }
 
-/* Deletes local files whose track is no longer in the library. */
+/* Deletes downloaded files whose track is no longer in the library. */
 static void prune(const Library *lib) {
   char dirpath[600];
   data_path(dirpath, sizeof dirpath, "music");
@@ -225,7 +273,7 @@ static void prune(const Library *lib) {
   closedir(d);
 }
 
-static void download_all(const Library *lib) {
+static void download_all(Library *lib) {
   int     total = 0;
   int64_t bytes = 0;
   bool   *need  = calloc((size_t)lib->count + 1, 1);
@@ -245,10 +293,9 @@ static void download_all(const Library *lib) {
 
   for (int i = 0; i < lib->count && !g_sync.cancel; i++) {
     if (!need[i]) continue;
-    const Track *t = &lib->tracks[i];
-    char         path[700], part[720], url[256], token[2048];
-    track_path(t, path, sizeof path);
-    snprintf(part, sizeof part, "%s.part", path);
+    Track *t = &lib->tracks[i];
+    char   part[720], url[256], token[2048];
+    snprintf(part, sizeof part, "%s.part", t->path);
     snprintf(url, sizeof url, FILES_URL "/%s?alt=media", t->id);
 
     long code = 401;
@@ -256,8 +303,10 @@ static void download_all(const Library *lib) {
       if (!auth_access_token(token, sizeof token, attempt > 0)) break;
       code = http_download(url, token, part, &g_sync.bytes_done, &g_sync.cancel);
     }
-    if (code == 200 && rename(part, path) == 0) {
+    if (code == 200 && rename(part, t->path) == 0) {
+      track_scan(t);
       g_sync.done++;
+      if (SDL_GetTicks() - g_last_publish > 3000) publish(lib);
     } else if (!g_sync.cancel) {
       remove(part);
       g_sync.failed++;
@@ -267,41 +316,87 @@ static void download_all(const Library *lib) {
   free(need);
 }
 
-static int sync_thread(void *arg) {
-  (void)arg;
+static Library *sync_drive(void) {
   Nodes    folders = {0}, files = {0};
-  Library *sizes = lib_new();
-  Library *lib   = NULL;
+  Library *lib = NULL;
 
-  if (list_drive(&folders, &files, sizes)) {
+  if (list_drive(&folders, &files)) {
     qsort(folders.v, (size_t)folders.n, sizeof(Node), cmp_node);
     lib = lib_new();
     for (int i = 0; i < files.n; i++) {
       char dir[1024];
       if (!build_dir(&folders, files.v[i].parent, g_settings.root_id, dir, sizeof dir)) continue;
-      /* config.json's root_folder is the older, name-based way to do the same */
       if (g_settings.root_id[0] || under_root(dir))
-        lib_add(lib, files.v[i].id, files.v[i].name, dir, sizes->tracks[i].size);
+        lib_add(lib, files.v[i].id, files.v[i].name, dir, NULL, files.v[i].size);
     }
-    lib_sort(lib);
-    log_msg("sync: found %d tracks in %d folders", lib->count, folders.n);
-
-    if (!lib_save(lib)) log_msg("sync: could not save the library index");
-    SDL_LockMutex(g_lock);
-    lib_free(g_pending);
-    g_pending = lib_clone(lib);
-    SDL_UnlockMutex(g_lock);
+    log_msg("sync: found %d tracks in Google Drive", lib->count);
+    carry_over(lib);
+    publish(lib);
 
     /* An empty listing more likely means a problem than an emptied Drive. */
     if (lib->count > 0) prune(lib);
+    scan_present(lib);
+    lib_save(lib);
     download_all(lib);
-    if (!g_sync.cancel) g_sync.phase = SYNC_DONE;
   }
-
-  lib_free(lib);
-  lib_free(sizes);
   nodes_free(&folders);
   nodes_free(&files);
+  return lib;
+}
+
+/* ------------------------------------------------------------ local folder */
+
+static void walk(Library *lib, const char *base, const char *rel, int depth) {
+  char dirpath[1100];
+  snprintf(dirpath, sizeof dirpath, "%s%s%s", base, rel[0] ? "/" : "", rel);
+  DIR *d = opendir(dirpath);
+  if (!d) {
+    if (depth == 0) log_msg("sync: cannot open %s", dirpath);
+    return;
+  }
+  struct dirent *e;
+  while ((e = readdir(d)) && !g_sync.cancel) {
+    if (e->d_name[0] == '.') continue;
+    char        path[1400], sub[1100];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", dirpath, e->d_name);
+    if (stat(path, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (depth < 12) {
+        snprintf(sub, sizeof sub, "%s%s%s", rel, rel[0] ? "/" : "", e->d_name);
+        walk(lib, base, sub, depth + 1);
+      }
+    } else if (file_ext(e->d_name)[0]) {
+      char id[64];
+      snprintf(id, sizeof id, "L%016llx", (unsigned long long)hash_str(path));
+      lib_add(lib, id, e->d_name, rel, path, (int64_t)st.st_size);
+      g_sync.listed = lib->count;
+    }
+  }
+  closedir(d);
+}
+
+static Library *sync_local(void) {
+  Library *lib = lib_new();
+  walk(lib, g_settings.local_path, "", 0);
+  log_msg("sync: found %d tracks in %s", lib->count, g_settings.local_path);
+  carry_over(lib);
+  publish(lib);
+  scan_present(lib);
+  return lib;
+}
+
+/* ------------------------------------------------------------------ thread */
+
+static int sync_thread(void *arg) {
+  (void)arg;
+  Library *lib = g_settings.source == SOURCE_LOCAL ? sync_local() : sync_drive();
+  if (lib) {
+    if (!lib_save(lib)) log_msg("sync: could not save the library index");
+    publish(lib);
+    if (!g_sync.cancel) g_sync.phase = SYNC_DONE;
+    lib_free(lib);
+  }
   g_running = false;
   return 0;
 }

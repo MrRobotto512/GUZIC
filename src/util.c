@@ -124,6 +124,17 @@ bool config_load(const char *path) {
 
 Settings g_settings;
 
+uint64_t hash_str(const char *s) {
+  uint64_t h = 1469598103934665603ull;
+  for (; *s; s++) h = (h ^ (unsigned char)*s) * 1099511628211ull;
+  return h;
+}
+
+static int get_int(const cJSON *root, const char *key, int fallback) {
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+  return cJSON_IsNumber(v) ? v->valueint : fallback;
+}
+
 void settings_load(void) {
   char path[600];
   memset(&g_settings, 0, sizeof g_settings);
@@ -138,18 +149,34 @@ void settings_load(void) {
     copy_str(root, "root_id", g_settings.root_id, sizeof g_settings.root_id);
     copy_str(root, "root_path", g_settings.root_path, sizeof g_settings.root_path);
   }
+  copy_str(root, "local_path", g_settings.local_path, sizeof g_settings.local_path);
+  g_settings.source     = get_int(root, "source", SOURCE_DRIVE) == SOURCE_LOCAL ? SOURCE_LOCAL : SOURCE_DRIVE;
+  g_settings.visualizer = get_int(root, "visualizer", 0);
+  g_settings.theme      = get_int(root, "theme", 0);
+  if (g_settings.visualizer < 0 || g_settings.visualizer >= VIZ_COUNT) g_settings.visualizer = 0;
+  if (g_settings.theme < 0) g_settings.theme = 0;
   cJSON_Delete(root);
 }
 
 bool settings_save(void) {
   char   path[600];
   cJSON *root = cJSON_CreateObject();
-  cJSON_AddStringToObject(root, "root_id", g_settings.root_id);
-  cJSON_AddStringToObject(root, "root_path", g_settings.root_path);
+  if (g_settings.chosen) {
+    cJSON_AddStringToObject(root, "root_id", g_settings.root_id);
+    cJSON_AddStringToObject(root, "root_path", g_settings.root_path);
+  }
+  cJSON_AddStringToObject(root, "local_path", g_settings.local_path);
+  cJSON_AddNumberToObject(root, "source", g_settings.source);
+  cJSON_AddNumberToObject(root, "visualizer", g_settings.visualizer);
+  cJSON_AddNumberToObject(root, "theme", g_settings.theme);
   char *text = cJSON_PrintUnformatted(root);
   data_path(path, sizeof path, "settings.json");
   bool ok = text && write_file(path, text);
   free(text);
   cJSON_Delete(root);
   return ok;
+}
+
+bool source_ready(void) {
+  return g_settings.source == SOURCE_LOCAL ? g_settings.local_path[0] != 0 : g_settings.chosen;
 }
