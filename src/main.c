@@ -792,6 +792,8 @@ static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
     for (int x = -(int)g_name_pos; x < W; x += bw) text_a(huge, T()->text, x, 90, 0, big, 70);
   }
 
+  if (g_settings.viz_full) return; /* the caption names the track instead */
+
   draw_art(key, pi->path, pi->album, MARGIN, 470, 400);
   int tx = MARGIN + 450;
   text(font(LIGHT, 84), T()->text, tx, 480, W - MARGIN - tx, pi->title);
@@ -800,20 +802,19 @@ static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
   draw_progress(pi, tx, 790, W - MARGIN - tx, T()->text, T()->dim);
 }
 
-/* ---- winamp: one framed display with four styles, and the track below ---- */
+/* ---- winamp: one display with four styles, framed or filling the screen ---- */
 
-#define PANEL_X 260
-#define PANEL_Y 150
-#define PANEL_W 1400
-#define PANEL_H 420
+static int g_px = 260, g_py = 150, g_pw = 1400, g_ph = 420; /* where the display is drawn */
 
 static void viz_spectrum(void) {
   /* Classic analyser: a few wide bars of stacked blocks, green up to yellow
      and red, each with a cap that falls slowly. */
-  enum { BARS = 24, LEVELS = 16, PITCH = 56, BAR_W = 40, SEG = 22 };
+  enum { BARS = 24, LEVELS = 16 };
   const float *band = viz_bands(), *peak = viz_peaks();
-  int          x0 = PANEL_X + (PANEL_W - (BARS * PITCH - (PITCH - BAR_W))) / 2;
-  int          base = PANEL_Y + PANEL_H - 34;
+  int          pitch = g_pw / (BARS + 1), bar_w = pitch * 5 / 7, seg = (g_ph - 70) / LEVELS;
+  int          gap = seg / 5 + 1;
+  int          x0 = g_px + (g_pw - (BARS * pitch - (pitch - bar_w))) / 2;
+  int          base = g_py + g_ph - 34;
   for (int b = 0; b < BARS; b++) {
     int   from = b * VIZ_BANDS / BARS, to = (b + 1) * VIZ_BANDS / BARS;
     float v = 0, pk = 0;
@@ -826,63 +827,73 @@ static void viz_spectrum(void) {
       SDL_Color c = l < 10 ? (SDL_Color){24, (Uint8)(150 + l * 8), 40, 255}
                     : l < 14 ? (SDL_Color){224, 204, 40, 255}
                              : (SDL_Color){226, 52, 40, 255};
-      fill(x0 + b * PITCH, base - (l + 1) * SEG + 4, BAR_W, SEG - 4, c);
+      fill(x0 + b * pitch, base - (l + 1) * seg + gap, bar_w, seg - gap, c);
     }
     if (cap > LEVELS) cap = LEVELS;
-    if (cap > 0) fill(x0 + b * PITCH, base - cap * SEG - 5, BAR_W, 5, (SDL_Color){186, 192, 200, 255});
+    if (cap > 0) fill(x0 + b * pitch, base - cap * seg - gap - 1, bar_w, gap + 1, (SDL_Color){186, 192, 200, 255});
   }
 }
 
 static void viz_scope(void) {
   int          n;
   const float *wave = viz_wave(&n);
-  int          mid = PANEL_Y + PANEL_H / 2, left = PANEL_X + 30, span = PANEL_W - 60;
+  int          mid = g_py + g_ph / 2, left = g_px + 30, span = g_pw - 60;
+  int          thick = g_ph > 600 ? 2 : 1;
   fill(left, mid, span, 1, (SDL_Color){24, 60, 34, 255});
   SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
   SDL_SetRenderDrawColor(g_ren, 70, 255, 130, 255);
   int px = left, py = mid;
   for (int i = 0; i < n; i++) {
     float v = wave[i] < -1 ? -1 : wave[i] > 1 ? 1 : wave[i];
-    int   x = left + i * span / (n - 1), y = mid + (int)(v * 170.0f);
+    int   x = left + i * span / (n - 1), y = mid + (int)(v * (float)g_ph * 0.4f);
     if (i)
-      for (int t = -1; t <= 1; t++) SDL_RenderDrawLine(g_ren, px, py + t, x, y + t);
+      for (int t = -thick; t <= thick; t++) SDL_RenderDrawLine(g_ren, px, py + t, x, y + t);
     px = x, py = y;
   }
 }
 
 static void viz_fire(void) {
   /* Smooth bars that burn from deep red at the foot to yellow at the tip. */
-  enum { PITCH = 34, BAR_W = 26, SLICE = 6 };
   const float *band = viz_bands(), *peak = viz_peaks();
-  int          x0 = PANEL_X + (PANEL_W - (VIZ_BANDS * PITCH - (PITCH - BAR_W))) / 2;
-  int          base = PANEL_Y + PANEL_H - 30, full = PANEL_H - 70;
+  int          pitch = g_pw / (VIZ_BANDS + 1), bar_w = pitch * 3 / 4, slice = g_ph > 600 ? 10 : 6;
+  int          x0 = g_px + (g_pw - (VIZ_BANDS * pitch - (pitch - bar_w))) / 2;
+  int          base = g_py + g_ph - 30, full = g_ph - 70;
   for (int b = 0; b < VIZ_BANDS; b++) {
     int h = (int)(band[b] * (float)full);
-    for (int y = 0; y < h; y += SLICE) {
+    for (int y = 0; y < h; y += slice) {
       float     f = (float)y / (float)full;
       SDL_Color c = {(Uint8)(150 + 105 * (f * 2 > 1 ? 1 : f * 2)), (Uint8)(20 + 215 * f),
                      (Uint8)(10 + 90 * f * f), 255};
-      fill(x0 + b * PITCH, base - y - SLICE, BAR_W, SLICE, c);
+      fill(x0 + b * pitch, base - y - slice, bar_w, slice, c);
     }
     int cap = (int)(peak[b] * (float)full);
-    if (cap > 4) fill(x0 + b * PITCH, base - cap - 4, BAR_W, 3, (SDL_Color){255, 240, 170, 255});
+    if (cap > 4) fill(x0 + b * pitch, base - cap - 4, bar_w, 3, (SDL_Color){255, 240, 170, 255});
   }
 }
 
 /* The waveform drawn into a small picture that is fed back into itself,
-   slightly enlarged, turned and faded, so it leaves swirling trails. */
-#define PL_W 350
-#define PL_H 105
+   slightly enlarged, turned and faded, so it leaves swirling trails. The
+   picture is as wide as it ever needs to be; its height follows the shape of
+   the display (a strip when framed, the screen's shape when full). */
+#define PL_W 352
+#define PL_MAX_H 198
 
 static void viz_plasma(void) {
-  static uint32_t     bufs[2][PL_W * PL_H];
-  static int          cur;
+  static uint32_t     bufs[2][PL_W * PL_MAX_H];
+  static int          cur, last_h;
   static SDL_Texture *tex;
   static float        t;
   if (!tex) {
-    tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, PL_W, PL_H);
+    tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, PL_W, PL_MAX_H);
     if (!tex) return;
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+  }
+  int ph = PL_W * g_ph / g_pw;
+  if (ph > PL_MAX_H) ph = PL_MAX_H;
+  if (ph < 16) ph = 16;
+  if (ph != last_h) {
+    memset(bufs, 0, sizeof bufs);
+    last_h = ph;
   }
   const float *band = viz_bands();
   float        bass = 0;
@@ -893,12 +904,12 @@ static void viz_plasma(void) {
   uint32_t *src = bufs[cur], *dst = bufs[cur ^ 1];
   float     zoom = 0.985f - bass * 0.035f, ang = 0.02f * sinf(t * 0.4f);
   float     ca = cosf(ang) * zoom, sa = sinf(ang) * zoom;
-  float     cx = PL_W / 2.0f, cy = PL_H / 2.0f;
-  for (int y = 0; y < PL_H; y++)
+  float     cx = PL_W / 2.0f, cy = (float)ph / 2.0f;
+  for (int y = 0; y < ph; y++)
     for (int x = 0; x < PL_W; x++) {
       float dx = (float)x - cx, dy = (float)y - cy;
       int   sx = (int)(cx + dx * ca - dy * sa + 0.5f), sy = (int)(cy + dx * sa + dy * ca + 0.5f);
-      uint32_t p = sx >= 0 && sx < PL_W && sy >= 0 && sy < PL_H ? src[sy * PL_W + sx] : 0;
+      uint32_t p = sx >= 0 && sx < PL_W && sy >= 0 && sy < ph ? src[sy * PL_W + sx] : 0;
       /* fade each colour by about 6 % */
       uint32_t r = (p >> 16 & 255) * 240 >> 8, g = (p >> 8 & 255) * 240 >> 8, b = (p & 255) * 240 >> 8;
       dst[y * PL_W + x] = 0xFF000000u | r << 16 | g << 8 | b;
@@ -909,37 +920,86 @@ static void viz_plasma(void) {
   const float *wave = viz_wave(&n);
   SDL_Color    c = mix(T()->a, T()->b, 0.5f + 0.5f * sinf(t * 0.7f));
   uint32_t     ink = 0xFF000000u | (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b;
-  int          py = PL_H / 2;
+  int          py = ph / 2;
   for (int x = 0; x < PL_W; x++) {
     float v = wave[x * (n - 1) / (PL_W - 1)];
-    int   y = PL_H / 2 + (int)((v < -1 ? -1 : v > 1 ? 1 : v) * (PL_H * 0.42f));
+    int   y = ph / 2 + (int)((v < -1 ? -1 : v > 1 ? 1 : v) * ((float)ph * 0.42f));
     int   lo = y < py ? y : py, hi = y < py ? py : y;
     for (int yy = lo; yy <= hi; yy++)
-      if (yy >= 0 && yy < PL_H) dst[yy * PL_W + x] = ink;
+      if (yy >= 0 && yy < ph) dst[yy * PL_W + x] = ink;
     py = y;
   }
   cur ^= 1;
   SDL_UpdateTexture(tex, NULL, dst, PL_W * (int)sizeof(uint32_t));
-  SDL_Rect to = {PANEL_X, PANEL_Y, PANEL_W, PANEL_H};
-  SDL_RenderCopy(g_ren, tex, NULL, &to);
+  SDL_Rect from = {0, 0, PL_W, ph}, to = {g_px, g_py, g_pw, g_ph};
+  SDL_RenderCopy(g_ren, tex, &from, &to);
 }
 
 static void draw_playing_winamp(const PlayerInfo *pi, const char *key) {
-  fill(PANEL_X - 3, PANEL_Y - 3, PANEL_W + 6, PANEL_H + 6, mix(T()->bg, T()->dim, 0.4f));
-  fill(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, (SDL_Color){5, 7, 9, 255});
+  bool full = g_settings.viz_full;
+  if (full) {
+    g_px = 0, g_py = 0, g_pw = W, g_ph = H;
+    fill(0, 0, W, H, (SDL_Color){5, 7, 9, 255});
+  } else {
+    g_px = 260, g_py = 150, g_pw = 1400, g_ph = 420;
+    fill(g_px - 3, g_py - 3, g_pw + 6, g_ph + 6, mix(T()->bg, T()->dim, 0.4f));
+    fill(g_px, g_py, g_pw, g_ph, (SDL_Color){5, 7, 9, 255});
+  }
   switch (g_settings.visualizer) {
   case VIZ_SCOPE:  viz_scope(); break;
   case VIZ_FIRE:   viz_fire(); break;
   case VIZ_PLASMA: viz_plasma(); break;
   default:         viz_spectrum(); break;
   }
+  if (full) return;
 
-  draw_art(key, pi->path, pi->album, PANEL_X, 640, 240);
-  int tx = PANEL_X + 280, tw = PANEL_X + PANEL_W - tx;
+  draw_art(key, pi->path, pi->album, g_px, 640, 240);
+  int tx = g_px + 280, tw = g_px + g_pw - tx;
   text(font(SEMI, 48), T()->text, tx, 644, tw, pi->title);
   text(font(REGULAR, 32), T()->a, tx, 718, tw, pi->artist);
   text(font(LIGHT, 28), T()->dim, tx, 766, tw, pi->album);
   draw_progress(pi, tx, 836, tw, T()->text, T()->dim);
+}
+
+/* In full screen the track is named only for a few seconds: when the screen
+   opens, when the song changes, and after a button press. */
+static Uint32 g_caption_until;
+
+static void show_caption(void) {
+  g_caption_until = SDL_GetTicks() + 5000;
+}
+
+static void draw_caption(const PlayerInfo *pi, const char *key) {
+  static char last[700];
+  if (strcmp(last, pi->path)) {
+    snprintf(last, sizeof last, "%s", pi->path);
+    show_caption();
+  }
+  Uint32 now = SDL_GetTicks();
+  if (pi->dur > 0) grad(0, H - 4, (int)(W * (pi->pos / pi->dur)), 4);
+  if (now >= g_caption_until && !pi->paused) return;
+
+  Uint32 left = pi->paused ? 5000 : g_caption_until - now;
+  Uint8  alpha = left > 600 ? 255 : (Uint8)(left * 255 / 600); /* fade out at the end */
+  SDL_Color back = {0, 0, 0, (Uint8)(alpha * 150 / 255)};
+  fill(0, H - 170, W, 166, back);
+  SDL_Texture *tex = art_get(key, pi->path);
+  if (tex) {
+    SDL_Rect dst = {MARGIN, H - 150, 120, 120};
+    SDL_SetTextureAlphaMod(tex, alpha);
+    SDL_RenderCopy(g_ren, tex, NULL, &dst);
+    SDL_SetTextureAlphaMod(tex, 255);
+  }
+  char sub[600];
+  snprintf(sub, sizeof sub, "%s  \xC2\xB7  %s", pi->artist, pi->album);
+  int tx = MARGIN + (tex ? 150 : 0);
+  text_a(font(SEMI, 40), (SDL_Color){240, 240, 244, 255}, tx, H - 146, W - 2 * MARGIN - 700, pi->title, alpha);
+  text_a(font(LIGHT, 28), (SDL_Color){170, 174, 184, 255}, tx, H - 88, W - 2 * MARGIN - 700, sub, alpha);
+  char hint[200];
+  snprintf(hint, sizeof hint, "%s%s     Cross: exit full screen     up / down: style",
+           pi->paused ? "paused     " : "", g_viz_names[g_settings.visualizer]);
+  int hw = text_width(font(REGULAR, 22), hint);
+  text_a(font(REGULAR, 22), (SDL_Color){170, 174, 184, 255}, W - MARGIN - hw, H - 60, 0, hint, alpha);
 }
 
 static void draw_playing(void) {
@@ -958,11 +1018,16 @@ static void draw_playing(void) {
   else
     draw_playing_winamp(&pi, key);
 
-  char hint[200];
-  snprintf(hint, sizeof hint, "visualizer: %s (up / down)     left / right: seek     Circle: back",
-           g_viz_names[g_settings.visualizer]);
-  text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
-  if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
+  if (g_settings.viz_full) {
+    draw_caption(&pi, key);
+  } else {
+    char hint[200];
+    snprintf(hint, sizeof hint,
+             "visualizer: %s (up / down)     Cross: full screen     left / right: seek     Circle: back",
+             g_viz_names[g_settings.visualizer]);
+    text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
+    if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
+  }
   draw_toast();
 }
 
@@ -1228,6 +1293,7 @@ static void cycle_viz(int delta) {
 static void do_action(Action a) {
   if (a == ACT_NONE) return;
   Screen scr = current_screen();
+  show_caption(); /* any button brings the full-screen caption back for a moment */
 
   if (scr == SCR_SETUP || scr == SCR_SIGNIN) {
     if (a == ACT_OPTIONS)
@@ -1294,8 +1360,18 @@ static void do_action(Action a) {
     case ACT_DOWN:  cycle_viz(1); break;
     case ACT_LEFT:  player_seek_rel(-10); break;
     case ACT_RIGHT: player_seek_rel(10); break;
-    case ACT_OK:    player_toggle_pause(); break;
-    case ACT_BACK:  g_pivot = PIVOT_COLLECTION; break;
+    case ACT_OK: /* Cross: the visualizer alone, or with the track details */
+      g_settings.viz_full = !g_settings.viz_full;
+      settings_save();
+      break;
+    case ACT_BACK:
+      if (g_settings.viz_full) {
+        g_settings.viz_full = false;
+        settings_save();
+      } else {
+        g_pivot = PIVOT_COLLECTION;
+      }
+      break;
     default: break;
     }
   } else if (scr == SCR_SETTINGS) {

@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.3.0"
+#define APP_VERSION "0.3.1"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -35,6 +35,7 @@ typedef struct {
   char root_path[512];   /* for display, e.g. "My Drive / Music" */
   char local_path[512];  /* music folder on this device; "" = not picked */
   int  visualizer;       /* VIZ_* */
+  bool viz_full;         /* the visualizer fills the screen */
   int  theme;            /* index into the UI's theme table */
 } Settings;
 
