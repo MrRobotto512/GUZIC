@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.2.8"
+#define APP_VERSION "0.3.0"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -25,7 +25,7 @@ typedef struct {
 extern Config g_cfg;
 
 enum { SOURCE_DRIVE, SOURCE_LOCAL };
-enum { VIZ_ZUNE, VIZ_BARS, VIZ_COUNT };
+enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_PLASMA, VIZ_COUNT };
 
 /* Choices made on screen, kept in <data>/settings.json. */
 typedef struct {

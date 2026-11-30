@@ -2,6 +2,7 @@
 #include "app.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -701,7 +702,8 @@ static void collection_play(void) {
 
 /* ------------------------------------------------------------- now playing */
 
-static const char *const g_viz_names[VIZ_COUNT] = {"zune", "winamp bars"};
+static const char *const g_viz_names[VIZ_COUNT] = {"zune", "winamp spectrum", "winamp oscilloscope",
+                                                   "winamp fire", "winamp plasma"};
 
 static void draw_progress(const PlayerInfo *pi, int x, int y, int w, SDL_Color fg, SDL_Color dim) {
   char pos[32], dur[32];
@@ -713,27 +715,71 @@ static void draw_progress(const PlayerInfo *pi, int x, int y, int w, SDL_Color f
   text_right(font(LIGHT, 26), dim, x + w, y + 18, dur);
 }
 
-static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
-  /* a slowly drifting wall of the library's album covers */
-  const int tile = 240;
-  if (g_album_count > 0) {
-    Uint32 t      = SDL_GetTicks() / 50;
-    int    shift  = (int)(t % (Uint32)tile);
-    int    scroll = (int)(t / (Uint32)tile);
-    for (int row = 0; row < 5; row++)
-      for (int col = 0; col < 10; col++) {
-        int idx = (int)(((unsigned)(col + scroll) * 7u + (unsigned)row * 13u) % (unsigned)g_album_count);
-        AlbumRow    *al  = &g_albums[idx];
-        SDL_Texture *tex = art_get(al->key, g_lib->tracks[al->tracks[0]].path);
-        if (!tex) continue;
-        SDL_Rect dst = {col * tile - shift, row * tile - 60, tile, tile};
-        SDL_SetTextureAlphaMod(tex, 255);
-        SDL_RenderCopy(g_ren, tex, NULL, &dst);
-      }
+/* ---- zune: a wall of album covers drifting behind the track ---- */
+
+#define WALL_TILE 240
+#define WALL_COLS 10
+#define WALL_ROWS 5
+#define WALL_W (WALL_COLS * WALL_TILE)
+#define WALL_H (WALL_ROWS * WALL_TILE)
+
+static SDL_Texture *g_wall;
+static bool         g_wall_dirty = true;
+static Uint32       g_wall_time;
+static int          g_wall_missing, g_wall_theme = -1;
+static float        g_wall_pos, g_name_pos;
+
+/* The wall is drawn once into its own picture, already darkened, so that a
+   frame only has to copy it: drawing fifty scaled covers and a see-through
+   layer every frame was what made the screen stutter. */
+static void build_wall(void) {
+  if (!g_wall) {
+    g_wall = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, WALL_W, WALL_H);
+    if (!g_wall) return;
+    SDL_SetTextureBlendMode(g_wall, SDL_BLENDMODE_NONE);
   }
+  if (SDL_SetRenderTarget(g_ren, g_wall) != 0) return;
+  fill(0, 0, WALL_W, WALL_H, T()->bg);
+  int missing = 0;
+  for (int row = 0; row < WALL_ROWS && g_album_count > 0; row++)
+    for (int col = 0; col < WALL_COLS; col++) {
+      int idx = (int)(((unsigned)col * 7u + (unsigned)row * 13u) % (unsigned)g_album_count);
+      AlbumRow    *al  = &g_albums[idx];
+      SDL_Texture *tex = art_get(al->key, g_lib->tracks[al->tracks[0]].path);
+      if (!tex) {
+        missing++;
+        continue;
+      }
+      SDL_Rect dst = {col * WALL_TILE, row * WALL_TILE, WALL_TILE, WALL_TILE};
+      SDL_SetTextureAlphaMod(tex, 255);
+      SDL_RenderCopy(g_ren, tex, NULL, &dst);
+    }
   SDL_Color veil = T()->bg;
   veil.a = 205;
-  fill(0, 0, W, H, veil);
+  fill(0, 0, WALL_W, WALL_H, veil);
+  SDL_SetRenderTarget(g_ren, NULL);
+  g_wall_missing = missing;
+  g_wall_time    = SDL_GetTicks();
+  g_wall_theme   = g_settings.theme;
+  g_wall_dirty   = false;
+}
+
+static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
+  /* rebuild when the library or theme changes, and while covers are still loading */
+  if (!g_wall || g_wall_dirty || g_wall_theme != g_settings.theme ||
+      (g_wall_missing && SDL_GetTicks() - g_wall_time > 2500))
+    build_wall();
+
+  /* Positions advance by a fixed step each frame, so the movement is even. */
+  g_wall_pos += 0.5f;
+  if (g_wall_pos >= WALL_W) g_wall_pos -= WALL_W;
+  if (g_wall) {
+    int off = (int)g_wall_pos;
+    for (int x = -off; x < W; x += WALL_W) {
+      SDL_Rect dst = {x, -60, WALL_W, WALL_H};
+      SDL_RenderCopy(g_ren, g_wall, NULL, &dst);
+    }
+  }
 
   /* the artist's name, very large, sliding across */
   char big[300];
@@ -741,8 +787,9 @@ static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
   TTF_Font *huge = font(LIGHT, 190);
   int       bw   = text_width(huge, big) + 240;
   if (bw > 240) {
-    int off = (int)((SDL_GetTicks() / 28) % (Uint32)bw);
-    for (int x = -off; x < W; x += bw) text_a(huge, T()->text, x, 90, 0, big, 70);
+    g_name_pos += 1.0f;
+    if (g_name_pos >= (float)bw) g_name_pos -= (float)bw;
+    for (int x = -(int)g_name_pos; x < W; x += bw) text_a(huge, T()->text, x, 90, 0, big, 70);
   }
 
   draw_art(key, pi->path, pi->album, MARGIN, 470, 400);
@@ -753,48 +800,146 @@ static void draw_playing_zune(const PlayerInfo *pi, const char *key) {
   draw_progress(pi, tx, 790, W - MARGIN - tx, T()->text, T()->dim);
 }
 
-static void draw_playing_bars(const PlayerInfo *pi, const char *key) {
-  const SDL_Color black = {0, 0, 0, 255}, fg = {235, 238, 240, 255}, dim = {150, 156, 164, 255};
-  fill(0, 0, W, H, black);
+/* ---- winamp: one framed display with four styles, and the track below ---- */
 
-  /* oscilloscope */
+#define PANEL_X 260
+#define PANEL_Y 150
+#define PANEL_W 1400
+#define PANEL_H 420
+
+static void viz_spectrum(void) {
+  /* Classic analyser: a few wide bars of stacked blocks, green up to yellow
+     and red, each with a cap that falls slowly. */
+  enum { BARS = 24, LEVELS = 16, PITCH = 56, BAR_W = 40, SEG = 22 };
+  const float *band = viz_bands(), *peak = viz_peaks();
+  int          x0 = PANEL_X + (PANEL_W - (BARS * PITCH - (PITCH - BAR_W))) / 2;
+  int          base = PANEL_Y + PANEL_H - 34;
+  for (int b = 0; b < BARS; b++) {
+    int   from = b * VIZ_BANDS / BARS, to = (b + 1) * VIZ_BANDS / BARS;
+    float v = 0, pk = 0;
+    for (int k = from; k < to; k++) {
+      if (band[k] > v) v = band[k];
+      if (peak[k] > pk) pk = peak[k];
+    }
+    int lit = (int)(v * LEVELS + 0.5f), cap = (int)(pk * LEVELS + 0.5f);
+    for (int l = 0; l < lit && l < LEVELS; l++) {
+      SDL_Color c = l < 10 ? (SDL_Color){24, (Uint8)(150 + l * 8), 40, 255}
+                    : l < 14 ? (SDL_Color){224, 204, 40, 255}
+                             : (SDL_Color){226, 52, 40, 255};
+      fill(x0 + b * PITCH, base - (l + 1) * SEG + 4, BAR_W, SEG - 4, c);
+    }
+    if (cap > LEVELS) cap = LEVELS;
+    if (cap > 0) fill(x0 + b * PITCH, base - cap * SEG - 5, BAR_W, 5, (SDL_Color){186, 192, 200, 255});
+  }
+}
+
+static void viz_scope(void) {
   int          n;
   const float *wave = viz_wave(&n);
+  int          mid = PANEL_Y + PANEL_H / 2, left = PANEL_X + 30, span = PANEL_W - 60;
+  fill(left, mid, span, 1, (SDL_Color){24, 60, 34, 255});
   SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
-  SDL_SetRenderDrawColor(g_ren, 40, 230, 60, 255);
-  int px = 160, py = 140;
-  for (int i = 1; i < n; i++) {
-    int x = 160 + i * 1600 / n, y = 140 + (int)(wave[i] * 70.0f);
-    SDL_RenderDrawLine(g_ren, px, py, x, y);
-    SDL_RenderDrawLine(g_ren, px, py + 1, x, y + 1);
+  SDL_SetRenderDrawColor(g_ren, 70, 255, 130, 255);
+  int px = left, py = mid;
+  for (int i = 0; i < n; i++) {
+    float v = wave[i] < -1 ? -1 : wave[i] > 1 ? 1 : wave[i];
+    int   x = left + i * span / (n - 1), y = mid + (int)(v * 170.0f);
+    if (i)
+      for (int t = -1; t <= 1; t++) SDL_RenderDrawLine(g_ren, px, py + t, x, y + t);
     px = x, py = y;
   }
+}
 
-  /* spectrum: stacked segments, green to yellow to red, with falling caps */
+static void viz_fire(void) {
+  /* Smooth bars that burn from deep red at the foot to yellow at the tip. */
+  enum { PITCH = 34, BAR_W = 26, SLICE = 6 };
   const float *band = viz_bands(), *peak = viz_peaks();
-  const int    base = 760, height = 500, seg = 14, bar_w = 30, pitch = 40;
-  const int    segs = height / seg;
+  int          x0 = PANEL_X + (PANEL_W - (VIZ_BANDS * PITCH - (PITCH - BAR_W))) / 2;
+  int          base = PANEL_Y + PANEL_H - 30, full = PANEL_H - 70;
   for (int b = 0; b < VIZ_BANDS; b++) {
-    int x   = 160 + b * pitch;
-    int lit = (int)(band[b] * (float)segs + 0.5f);
-    for (int s = 0; s < lit && s < segs; s++) {
-      float     f = (float)s / (float)segs;
-      SDL_Color c = f < 0.55f ? (SDL_Color){30, 220, 50, 255}
-                    : f < 0.8f ? (SDL_Color){235, 220, 40, 255}
-                               : (SDL_Color){240, 50, 40, 255};
-      fill(x, base - (s + 1) * seg + 3, bar_w, seg - 3, c);
+    int h = (int)(band[b] * (float)full);
+    for (int y = 0; y < h; y += SLICE) {
+      float     f = (float)y / (float)full;
+      SDL_Color c = {(Uint8)(150 + 105 * (f * 2 > 1 ? 1 : f * 2)), (Uint8)(20 + 215 * f),
+                     (Uint8)(10 + 90 * f * f), 255};
+      fill(x0 + b * PITCH, base - y - SLICE, BAR_W, SLICE, c);
     }
-    int cap = (int)(peak[b] * (float)segs + 0.5f);
-    if (cap > segs) cap = segs;
-    if (cap > 0) fill(x, base - cap * seg - 4, bar_w, 4, (SDL_Color){200, 205, 215, 255});
+    int cap = (int)(peak[b] * (float)full);
+    if (cap > 4) fill(x0 + b * PITCH, base - cap - 4, BAR_W, 3, (SDL_Color){255, 240, 170, 255});
+  }
+}
+
+/* The waveform drawn into a small picture that is fed back into itself,
+   slightly enlarged, turned and faded, so it leaves swirling trails. */
+#define PL_W 350
+#define PL_H 105
+
+static void viz_plasma(void) {
+  static uint32_t     bufs[2][PL_W * PL_H];
+  static int          cur;
+  static SDL_Texture *tex;
+  static float        t;
+  if (!tex) {
+    tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, PL_W, PL_H);
+    if (!tex) return;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+  }
+  const float *band = viz_bands();
+  float        bass = 0;
+  for (int k = 0; k < 6; k++) bass += band[k];
+  bass /= 6.0f;
+  t += 0.016f;
+
+  uint32_t *src = bufs[cur], *dst = bufs[cur ^ 1];
+  float     zoom = 0.985f - bass * 0.035f, ang = 0.02f * sinf(t * 0.4f);
+  float     ca = cosf(ang) * zoom, sa = sinf(ang) * zoom;
+  float     cx = PL_W / 2.0f, cy = PL_H / 2.0f;
+  for (int y = 0; y < PL_H; y++)
+    for (int x = 0; x < PL_W; x++) {
+      float dx = (float)x - cx, dy = (float)y - cy;
+      int   sx = (int)(cx + dx * ca - dy * sa + 0.5f), sy = (int)(cy + dx * sa + dy * ca + 0.5f);
+      uint32_t p = sx >= 0 && sx < PL_W && sy >= 0 && sy < PL_H ? src[sy * PL_W + sx] : 0;
+      /* fade each colour by about 6 % */
+      uint32_t r = (p >> 16 & 255) * 240 >> 8, g = (p >> 8 & 255) * 240 >> 8, b = (p & 255) * 240 >> 8;
+      dst[y * PL_W + x] = 0xFF000000u | r << 16 | g << 8 | b;
+    }
+
+  /* the new waveform, in a colour that drifts between the theme's two */
+  int          n;
+  const float *wave = viz_wave(&n);
+  SDL_Color    c = mix(T()->a, T()->b, 0.5f + 0.5f * sinf(t * 0.7f));
+  uint32_t     ink = 0xFF000000u | (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b;
+  int          py = PL_H / 2;
+  for (int x = 0; x < PL_W; x++) {
+    float v = wave[x * (n - 1) / (PL_W - 1)];
+    int   y = PL_H / 2 + (int)((v < -1 ? -1 : v > 1 ? 1 : v) * (PL_H * 0.42f));
+    int   lo = y < py ? y : py, hi = y < py ? py : y;
+    for (int yy = lo; yy <= hi; yy++)
+      if (yy >= 0 && yy < PL_H) dst[yy * PL_W + x] = ink;
+    py = y;
+  }
+  cur ^= 1;
+  SDL_UpdateTexture(tex, NULL, dst, PL_W * (int)sizeof(uint32_t));
+  SDL_Rect to = {PANEL_X, PANEL_Y, PANEL_W, PANEL_H};
+  SDL_RenderCopy(g_ren, tex, NULL, &to);
+}
+
+static void draw_playing_winamp(const PlayerInfo *pi, const char *key) {
+  fill(PANEL_X - 3, PANEL_Y - 3, PANEL_W + 6, PANEL_H + 6, mix(T()->bg, T()->dim, 0.4f));
+  fill(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, (SDL_Color){5, 7, 9, 255});
+  switch (g_settings.visualizer) {
+  case VIZ_SCOPE:  viz_scope(); break;
+  case VIZ_FIRE:   viz_fire(); break;
+  case VIZ_PLASMA: viz_plasma(); break;
+  default:         viz_spectrum(); break;
   }
 
-  draw_art(key, pi->path, pi->album, 160, 820, 170);
-  text(font(SEMI, 40), fg, 360, 822, 1400, pi->title);
-  char sub[600];
-  snprintf(sub, sizeof sub, "%s  \xC2\xB7  %s", pi->artist, pi->album);
-  text(font(LIGHT, 30), dim, 360, 880, 1400, sub);
-  draw_progress(pi, 360, 944, 1400, fg, dim);
+  draw_art(key, pi->path, pi->album, PANEL_X, 640, 240);
+  int tx = PANEL_X + 280, tw = PANEL_X + PANEL_W - tx;
+  text(font(SEMI, 48), T()->text, tx, 644, tw, pi->title);
+  text(font(REGULAR, 32), T()->a, tx, 718, tw, pi->artist);
+  text(font(LIGHT, 28), T()->dim, tx, 766, tw, pi->album);
+  draw_progress(pi, tx, 836, tw, T()->text, T()->dim);
 }
 
 static void draw_playing(void) {
@@ -808,10 +953,10 @@ static void draw_playing(void) {
   }
   char key[24];
   album_key(pi.artist, pi.album, key, sizeof key);
-  if (g_settings.visualizer == VIZ_BARS)
-    draw_playing_bars(&pi, key);
-  else
+  if (g_settings.visualizer == VIZ_ZUNE)
     draw_playing_zune(&pi, key);
+  else
+    draw_playing_winamp(&pi, key);
 
   char hint[200];
   snprintf(hint, sizeof hint, "visualizer: %s (up / down)     left / right: seek     Circle: back",
@@ -1281,12 +1426,17 @@ int main(int argc, char *argv[]) {
   size_t   script_pos = 0, script_len = strlen(script);
   uint32_t shot_frame = 0;
 
+  double perf_sum = 0, perf_worst = 0;
+  int    perf_frames = 0;
+
   while (running) {
     PlayerInfo now;
     player_info(&now);
     bool      lively = current_screen() == SCR_PLAYING && now.active;
+    Uint64    frame_start = SDL_GetPerformanceCounter();
     SDL_Event ev;
-    bool      have = SDL_WaitEventTimeout(&ev, lively ? 16 : 50);
+    /* while a visualizer runs, frames follow one another without waiting */
+    bool have = lively ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, 50);
     while (have) {
       switch (ev.type) {
       case SDL_QUIT:
@@ -1348,6 +1498,7 @@ int main(int argc, char *argv[]) {
       lib_free(g_lib);
       g_lib = fresh;
       build_index();
+      g_wall_dirty = true;
     } else if (last_phase != g_sync.phase || (last_done != g_sync.done && g_frame % 40 == 0)) {
       build_index();
     }
@@ -1402,6 +1553,23 @@ int main(int argc, char *argv[]) {
       }
     }
     SDL_RenderPresent(g_ren);
+
+    if (lively) {
+      /* Hold about 60 frames a second where presenting doesn't already wait
+         for the screen, and note how long frames take: the log is the only
+         view of the console's speed from a development machine. */
+      double ms = (double)(SDL_GetPerformanceCounter() - frame_start) * 1000.0 /
+                  (double)SDL_GetPerformanceFrequency();
+      if (ms < 14.0) SDL_Delay((Uint32)(16.0 - ms));
+      perf_sum += ms;
+      if (ms > perf_worst) perf_worst = ms;
+      if (++perf_frames == 600) {
+        log_msg("perf: %s: %.1f ms a frame to draw, worst %.1f", g_viz_names[g_settings.visualizer],
+                perf_sum / perf_frames, perf_worst);
+        perf_sum = perf_worst = 0;
+        perf_frames = 0;
+      }
+    }
   }
 
   log_msg("shutting down");
