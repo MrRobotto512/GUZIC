@@ -9,7 +9,7 @@
 #include "gx.h" /* drawing through the graphics chip; also brings in SDL */
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.6.0"
+#define APP_VERSION "0.6.1"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -230,6 +230,8 @@ void            milk_use_gl(bool on);      /* draw on the graphics chip from now
 unsigned        milk_gl_texture(void);     /* then: the finished frame, as an OpenGL texture */
 const char     *milk_preset_name(void);
 void            milk_next_preset(void);
+bool            milk_keep(int set);        /* stay on this preset: 0/1 to set, -1 to switch; gives the state */
+bool            milk_kept(void);
 int             milk_preset_count(void);
 bool            milk_load_named(const char *name_or_path);
 void            milk_set_frame_time(double seconds);

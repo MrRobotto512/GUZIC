@@ -1340,6 +1340,7 @@ typedef struct {
   bool        slow; /* found too heavy for this machine: not picked again */
 } Entry;
 
+static bool   g_keep; /* the user asked to stay on this preset */
 static Entry *g_list;
 static int    g_count, g_cap, g_at = -1;
 static bool   g_scanned;
@@ -1478,6 +1479,17 @@ bool milk_load_named(const char *name) {
   return ok;
 }
 
+/* Keeping the preset: it stays until this is turned off or another is asked for. */
+bool milk_keep(int set) { /* 0 or 1 to set, -1 to switch over; gives the new state */
+  if (set >= 0) g_keep = set != 0;
+  else g_keep = !g_keep;
+  if (!g_keep && P.loaded) P.next_at = g_time + 24 + 10 * frand(); /* a fresh spell before the next change */
+  return g_keep;
+}
+bool milk_kept(void) {
+  return g_keep;
+}
+
 const char *milk_preset_name(void) {
   return P.loaded ? P.name : "";
 }
@@ -1509,7 +1521,7 @@ const uint32_t *milk_render(float aspect, int *w, int *h) {
   sound_update();
 
   bool beat = s_imm_rel[0] > 1.6f && g_time - P.start > 16;
-  if (!P.loaded || g_time > P.next_at || beat) milk_next_preset();
+  if (!P.loaded || (!g_keep && (g_time > P.next_at || beat))) milk_next_preset();
   if (!P.loaded) return NULL;
   g_ay = aspect > 0.05f && aspect < 1 ? aspect : 0.5625f, g_iay = 1 / g_ay;
 

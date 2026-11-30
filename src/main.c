@@ -711,7 +711,7 @@ static const char *viz_label(void) {
   if (g_settings.visualizer == VIZ_WARP)
     snprintf(s, sizeof s, "warp \xC2\xB7 %s", warp_preset_name());
   else if (g_settings.visualizer == VIZ_MILK)
-    snprintf(s, sizeof s, "milkdrop \xC2\xB7 %.64s", milk_preset_name());
+    snprintf(s, sizeof s, "milkdrop \xC2\xB7 %.64s%s", milk_preset_name(), milk_kept() ? " (kept)" : "");
   else
     snprintf(s, sizeof s, "%s", g_viz_names[g_settings.visualizer]);
   return s;
@@ -1214,7 +1214,8 @@ static void draw_playing(void) {
     char hint[320];
     bool presets = g_settings.visualizer == VIZ_WARP || g_settings.visualizer == VIZ_MILK;
     snprintf(hint, sizeof hint, "visualizer: %s (up / down)     %sCross: full screen     left / right: seek     Circle: back",
-             viz_label(), presets ? "R3: next preset     " : "");
+             viz_label(), g_settings.visualizer == VIZ_MILK ? (milk_kept() ? "L3: let presets change     R3: next preset     " : "L3: keep this preset     R3: next preset     ")
+                          : presets ? "R3: next preset     " : "");
     text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
     if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
   }
@@ -1443,7 +1444,7 @@ static void draw_pick(void) {
 
 typedef enum {
   ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_PAUSE, ACT_SHUFFLE,
-  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ, ACT_PRESET
+  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ, ACT_PRESET, ACT_KEEP
 } Action;
 
 static Action key_action(SDL_Keycode k) {
@@ -1462,6 +1463,7 @@ static Action key_action(SDL_Keycode k) {
   case SDLK_o:            return ACT_OPTIONS;
   case SDLK_v:            return ACT_VIZ;
   case SDLK_n:            return ACT_PRESET;
+  case SDLK_k:            return ACT_KEEP;
   default:                return ACT_NONE;
   }
 }
@@ -1482,6 +1484,7 @@ static Action button_action(Uint8 b) {
   case SDL_CONTROLLER_BUTTON_TOUCHPAD:
   case SDL_CONTROLLER_BUTTON_BACK:          return ACT_VIZ;
   case SDL_CONTROLLER_BUTTON_RIGHTSTICK:    return ACT_PRESET;
+  case SDL_CONTROLLER_BUTTON_LEFTSTICK:     return ACT_KEEP;
   default:                                  return ACT_NONE;
   }
 }
@@ -1540,6 +1543,9 @@ static void do_action(Action a) {
   case ACT_PIVOT_NEXT: g_pivot = (g_pivot + 1) % PIVOT_COUNT; return;
   case ACT_OPTIONS:    g_pivot = g_pivot == PIVOT_SETTINGS ? PIVOT_COLLECTION : PIVOT_SETTINGS; return;
   case ACT_VIZ:        cycle_viz(1); return;
+  case ACT_KEEP: /* L3: stay on this MilkDrop preset, or let them change again */
+    if (g_settings.visualizer == VIZ_MILK) milk_keep(-1);
+    return;
   case ACT_PRESET:
     if (g_settings.visualizer == VIZ_MILK) milk_next_preset();
     if (g_settings.visualizer == VIZ_WARP) warp_next_preset();
@@ -1611,6 +1617,7 @@ static Action script_action(char c) {
   case 'T': return ACT_SHUFFLE;
   case 'V': return ACT_VIZ;
   case 'M': return ACT_PRESET;
+  case 'K': return ACT_KEEP;
   default:  return ACT_NONE;
   }
 }

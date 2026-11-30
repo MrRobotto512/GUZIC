@@ -47,7 +47,8 @@ Put presets in `presets/` inside the app's data folder
 (`/data/homebrew/GuZic/data/presets/` on the console) and any images they use
 in `textures/` beside it. With no preset files there, three small presets
 built into GuZic are shown. R3 skips to another preset; otherwise they change
-every half minute or so, or on a strong beat.
+every half minute or so, or on a strong beat. L3 keeps the current one until
+L3 is pressed again.
 
 No presets are included in this repository. The ones that come with
 [MilkDrop3](https://github.com/milkdrop2077/MilkDrop3) are free for personal
@@ -117,11 +118,12 @@ logs in that folder too.
 | Options | Settings |
 | Touchpad | Next visualizer |
 | R3 | Next preset (warp and milkdrop) |
+| L3 | Keep the current milkdrop preset, or let them change again |
 
 On the now playing screen, left and right seek 10 seconds, up and down change
 the visualizer, and Cross switches it between framed and full screen. In the folder picker, Triangle chooses the folder.
 
-On Linux: arrows, Enter, Backspace, Space, `R`, `[` `]`, Tab, `O`, `V`, `N`, Esc.
+On Linux: arrows, Enter, Backspace, Space, `R`, `[` `]`, Tab, `O`, `V`, `N`, `K`, Esc.
 
 ## Building
 
