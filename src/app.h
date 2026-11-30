@@ -6,8 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gx.h" /* drawing through the graphics chip; also brings in SDL */
+
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.5.0"
+#define APP_VERSION "0.6.0"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -25,7 +27,8 @@ typedef struct {
 extern Config g_cfg;
 
 enum { SOURCE_DRIVE, SOURCE_LOCAL };
-enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_WARP, VIZ_RADIAL, VIZ_LYRICS, VIZ_MILK, VIZ_COUNT };
+enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_WARP, VIZ_RADIAL, VIZ_LYRICS, VIZ_MILK, VIZ_RIBBON, VIZ_NEBULA,
+       VIZ_EARTH, VIZ_COUNT };
 
 /* Choices made on screen, kept in <data>/settings.json. */
 typedef struct {
@@ -223,13 +226,25 @@ void            warp_next_preset(void);
 /* Draws a frame of the current MilkDrop preset; aspect = height / width of
    where it will be shown. NULL when there is nothing to show. */
 const uint32_t *milk_render(float aspect, int *w, int *h);
+void            milk_use_gl(bool on);      /* draw on the graphics chip from now on */
+unsigned        milk_gl_texture(void);     /* then: the finished frame, as an OpenGL texture */
 const char     *milk_preset_name(void);
 void            milk_next_preset(void);
 int             milk_preset_count(void);
 bool            milk_load_named(const char *name_or_path);
 void            milk_set_frame_time(double seconds);
 void            milk_benchmark(int presets, int frames); /* results go to the log */
+int             milk_check_dir(const char *dir);         /* results go to the log */
 void            milk_shutdown(void);
+
+/* ------------------------------------------------------------- glbench.c */
+
+void gl_benchmark(int screen_w, int screen_h); /* times OpenGL work; results go to the log */
+
+/* --------------------------------------------------------------- vizgl.c */
+
+/* Shader visualizers: 0 ribbon, 1 nebula, 2 earth. a, b: the theme's colours. */
+bool vizgl_draw(int which, const SDL_Rect *where, const unsigned char a[3], const unsigned char b[3]);
 
 /* -------------------------------------------------------------- lyrics.c */
 
@@ -262,11 +277,8 @@ void        update_shutdown(void);
 
 /* ----------------------------------------------------------------- art.c */
 
-struct SDL_Renderer;
-struct SDL_Texture;
-
-void                art_init(struct SDL_Renderer *ren);
-struct SDL_Texture *art_get(const char *key, const char *track_path); /* NULL until loaded */
+void         art_init(SDL_Renderer *ren);
+SDL_Texture *art_get(const char *key, const char *track_path); /* NULL until loaded */
 void                art_pump(void);        /* main thread, once per frame */
 void                art_clear_cache(void); /* forget everything, on disk too */
 void                art_shutdown(void);

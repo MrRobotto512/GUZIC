@@ -43,6 +43,27 @@ static float     g_gu[GY + 1][GX + 1], g_gv[GY + 1][GX + 1];
 static double    g_time, g_fps = 60, g_frame;
 static uint32_t  g_seed = 0xC0FFEE11u;
 
+/* On the graphics chip (milkgl.c) the same shapes and lines are handed over
+   instead of being filled in here. */
+static bool     g_gl;
+static unsigned g_gl_tex;
+#define GL_W 1920
+#define GL_H 1080
+
+void milk_use_gl(bool on) {
+  if (on && !g_gl) { /* a file named "milkprof" in the data folder: time each step */
+    char path[600];
+    data_path(path, sizeof path, "milkprof");
+    char *flag = read_file(path, NULL);
+    mgl_profile(flag != NULL);
+    free(flag);
+  }
+  g_gl = on;
+}
+unsigned milk_gl_texture(void) {
+  return g_gl ? g_gl_tex : 0;
+}
+
 static uint32_t rnd(void) {
   g_seed ^= g_seed << 13, g_seed ^= g_seed >> 17, g_seed ^= g_seed << 5;
   return g_seed;
@@ -498,7 +519,15 @@ static bool preset_load(const char *name, const char *dir, char *text, char *why
   P.mod_start = (float)kvf("fModWaveAlphaStart", 0.75), P.mod_end = (float)kvf("fModWaveAlphaEnd", 0.95);
   P.warp_speed = (float)kvf("fWarpAnimSpeed", 1), P.warp_scale = (float)kvf("fWarpScale", 1);
 
-  set_size(P.warp_sh || P.comp_sh ? 512 : 1024, P.warp_sh || P.comp_sh ? 256 : 512);
+  if (g_gl) {
+    set_size(GL_W, GL_H);
+    if (!mgl_begin(GL_W, GL_H, 1920, 1080) || !mgl_preset(P.warp_sh, P.comp_sh, why, whyn)) {
+      if (!why[0]) snprintf(why, whyn, "the graphics chip could not be set up");
+      preset_unload();
+      return false;
+    }
+  } else
+    set_size(P.warp_sh || P.comp_sh ? 512 : 1024, P.warp_sh || P.comp_sh ? 256 : 512);
   P.start = g_time, P.next_at = g_time + 24 + 10 * frand();
   for (int i = 0; i < 4; i++) P.rand_preset[i] = frand();
   for (int i = 0; i < 24; i++)
@@ -574,6 +603,7 @@ static float pf(int i) {
 
 static uint32_t *D; /* the picture being drawn on */
 
+
 typedef struct {
   int r, g, b, a; /* colour 0..255, opacity 0..256 */
 } Col;
@@ -613,6 +643,10 @@ static inline void blend(uint32_t *p, int r, int g, int b, int a, bool add) {
 static void dot(float x, float y, int size, Col c, bool add) {
   if (!(fabsf(x) < 1e5f) || !(fabsf(y) < 1e5f) || c.a <= 0) return;
   int x0 = (int)floorf(x), y0 = (int)floorf(y);
+  if (g_gl) {
+    mgl_rect((float)x0, (float)y0, (float)(x0 + size), (float)(y0 + size), (const int *)&c, add);
+    return;
+  }
   for (int j = y0; j < y0 + size; j++)
     for (int i = x0; i < x0 + size; i++)
       if (i >= 0 && j >= 0 && i < W && j < H) blend(&D[j * W + i], c.r, c.g, c.b, c.a, add);
@@ -623,6 +657,10 @@ static void dot(float x, float y, int size, Col c, bool add) {
 static void line(float x0, float y0, float x1, float y1, Col c0, Col c1, bool add) {
   if (!(fabsf(x0) < 1e5f) || !(fabsf(y0) < 1e5f) || !(fabsf(x1) < 1e5f) || !(fabsf(y1) < 1e5f)) return;
   if ((x0 < 0 && x1 < 0) || (y0 < 0 && y1 < 0) || (x0 >= W && x1 >= W) || (y0 >= H && y1 >= H)) return;
+  if (g_gl) {
+    mgl_line(floorf(x0), floorf(y0), floorf(x1), floorf(y1), (const int *)&c0, (const int *)&c1, add);
+    return;
+  }
   int ix0 = (int)floorf(x0), iy0 = (int)floorf(y0), ix1 = (int)floorf(x1), iy1 = (int)floorf(y1);
   int steps = abs(ix1 - ix0) > abs(iy1 - iy0) ? abs(ix1 - ix0) : abs(iy1 - iy0);
   if (steps == 0 || steps > 16384) return;
@@ -653,6 +691,12 @@ static inline uint32_t tex_point(const uint32_t *tex, float u, float v) {
 /* A filled triangle with colours blended between its corners, optionally
    multiplied by the previous picture. Shared edges are drawn exactly once. */
 static void triangle(const Vtx *a, const Vtx *b, const Vtx *c, bool add, const uint32_t *tex) {
+  if (g_gl) {
+    for (const Vtx *q = a; q; q = q == a ? b : q == b ? c : NULL)
+      if (!(fabsf(q->x) < 16000.0f) || !(fabsf(q->y) < 16000.0f)) return;
+    mgl_triangle(&a->x, &b->x, &c->x, add, tex != NULL);
+    return;
+  }
   const Vtx *v[3] = {a, b, c};
   int64_t    X[3], Y[3];
   for (int i = 0; i < 3; i++) {
@@ -713,6 +757,10 @@ static void triangle(const Vtx *a, const Vtx *b, const Vtx *c, bool add, const u
 }
 
 static void rect(float fx0, float fy0, float fx1, float fy1, Col c) {
+  if (g_gl) {
+    mgl_rect(floorf(fx0), floorf(fy0), floorf(fx1), floorf(fy1), (const int *)&c, false);
+    return;
+  }
   int x0 = (int)floorf(fx0), y0 = (int)floorf(fy0), x1 = (int)floorf(fx1), y1 = (int)floorf(fy1);
   if (x0 < 0) x0 = 0;
   if (y0 < 0) y0 = 0;
@@ -1474,6 +1522,28 @@ const uint32_t *milk_render(float aspect, int *w, int *h) {
     snprintf(name, sizeof name, "blur%d", k);
     blur = blur || (P.warp_sh && shader_uses(P.warp_sh, name)) || (P.comp_sh && shader_uses(P.comp_sh, name));
   }
+  if (g_gl) {
+    static ShaderEnv genv;
+    fill_env(&genv, NULL);
+    mgl_onto_previous();
+    draw_motion_vectors();
+    float gdecay = pf(PF_DECAY);
+    mgl_warp(&g_gu[0][0], &g_gv[0][0], GX, GY, &genv, blur, gdecay > 1 ? 1 : gdecay < 0 ? 0 : gdecay, pf(PF_WRAP) != 0);
+    float gscale = P.wave_scale / 128.0f, gmix2 = P.wave_smoothing, gmix1 = gscale * (1 - gmix2);
+    s_wave[0][0] = s_wave[1][0] = s_raw[0] * gscale;
+    for (int i = 1; i < NSAMP; i++) s_wave[0][i] = s_wave[1][i] = s_raw[i] * gmix1 + s_wave[0][i - 1] * gmix2;
+    draw_shapes(src);
+    draw_custom_waves();
+    draw_wave();
+    draw_borders_and_centre();
+    float ea = pf(PF_ECHO_ALPHA);
+    float plain[8] = {pf(PF_GAMMA), ea > 0.001f ? clamp01(ea) : 0, pf(PF_ECHO_ZOOM), (float)((int)pf(PF_ECHO_ORIENT) & 3),
+                      pf(PF_BRIGHTEN) != 0, pf(PF_DARKEN) != 0, pf(PF_SOLARIZE) != 0, pf(PF_INVERT) != 0};
+    g_gl_tex = mgl_show(&genv, plain);
+    g_frame += 1;
+    *w = W, *h = H;
+    return g_out;
+  }
   if (blur) make_blurs(src);
   D = src;
   draw_motion_vectors();
@@ -1575,4 +1645,22 @@ void milk_benchmark(int presets, int frames) {
   log_msg("milk bench: %d presets, %.1f ms a frame on average, %d helper threads", done, done ? all / done : 0, g_pool.n);
   g_fixed_dt = saved;
   P.next_at  = g_time;
+}
+
+/* Developer aid: tries to load every preset in a folder, the way the app
+   would, and says in the log which do not. Returns how many did. */
+int milk_check_dir(const char *dir) {
+  DIR *d  = opendir(dir);
+  int  ok = 0, bad = 0;
+  for (struct dirent *e; d && (e = readdir(d));) {
+    size_t len = strlen(e->d_name);
+    if (len < 6 || strcasecmp(e->d_name + len - 5, ".milk")) continue;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    if (milk_load_named(path)) ok++;
+    else bad++;
+  }
+  if (d) closedir(d);
+  log_msg("milk check: %d load, %d do not", ok, bad);
+  return ok;
 }

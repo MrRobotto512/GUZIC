@@ -4,19 +4,21 @@
 
 A music player for jailbroken PS5s. It plays MP3 and FLAC files mirrored from
 a Google Drive folder or read from a folder on the console, with an interface
-in the style of the Zune desktop software. The same source also builds for
-Linux, which is where most development and testing happens.
+in the style of the Zune desktop software. It draws with the console's
+graphics chip, through OpenGL. The same source also builds for Linux, which
+is where most development and testing happens.
 
 ## What it does
 
 - **Collection**: artists, albums and songs side by side, built from the
   files' tags (ID3v2/ID3v1 and FLAC comments) with embedded cover art.
-- **Now playing**: eight visualizers, each framed with the track details or
+- **Now playing**: eleven visualizers, each framed with the track details or
   filling the screen: a Zune-style drifting wall of album covers; Winamp-style
   spectrum, oscilloscope and fire; "warp", a feedback visualizer in the
   spirit of MilkDrop with its own presets; a radial spectrum around the album
-  cover; the song's lyrics, scrolling in time; and "milkdrop", which plays
-  real MilkDrop preset files (see below).
+  cover; the song's lyrics, scrolling in time; "milkdrop", which plays real
+  MilkDrop preset files (see below); and three in the manner of the
+  PlayStation 3's: "ribbon", "nebula" and "earth".
 - **Lyrics**: from a `.lrc` file beside the song, from the song file itself,
   or, if switched on in settings, from [LRCLIB](https://lrclib.net), which is
   sent the song's title, artist, album and length.
@@ -33,12 +35,13 @@ reads `.milk` files and follows MilkDrop's own steps and arithmetic: the
 per-frame and per-vertex equations, the warp grid, custom shapes and waves,
 the built-in waveforms, borders, motion vectors, video echo and gamma.
 
-MilkDrop 2 and 3 presets also contain pixel shaders, written in HLSL for a
-graphics chip. GuZic draws without one, so `src/shader.c` interprets that
-shader code itself, a batch of pixels at a time on several processor cores,
-on a picture of 512 x 256 that is then stretched to the screen. That covers
-most presets; it leaves out ones that are too heavy to run this way (ray
-marchers with long loops) and ones whose shader is not in the preset file.
+MilkDrop 2 and 3 presets also contain pixel shaders, written in HLSL.
+`src/shader.c` reads that code and rewrites it in OpenGL's shading language,
+and `src/milkgl.c` runs MilkDrop's drawing steps on the graphics chip: the
+picture and the final step are both 1920 x 1080. The same
+file can also run the shaders itself, on the processor, a batch of pixels at
+a time; `tools/milktest.c` uses that, and it is how the engine was first
+built. Presets whose shader is not in the preset file cannot be shown.
 
 Put presets in `presets/` inside the app's data folder
 (`/data/homebrew/GuZic/data/presets/` on the console) and any images they use
@@ -123,14 +126,17 @@ On Linux: arrows, Enter, Backspace, Space, `R`, `[` `]`, Tab, `O`, `V`, `N`, Esc
 ## Building
 
 PS5 app (needs the [ps5-payload-dev](https://github.com/ps5-payload-dev/pacbrew-repo)
-toolchain in `/opt/ps5-payload-sdk` and the native-app kit from
+toolchain in `/opt/ps5-payload-sdk`, the native-app kit from
 [Forwarder Manager](https://github.com/heydemoura/ps5-forwarder-manager) in
-`~/ps5-app-kit`):
+`~/ps5-app-kit`, and the unpacked release archive of the
+[ps5-opengl](https://github.com/BlackBearRevived/ps5-opengl) kit, whose
+folder is `GL_SDK` in `Makefile.app`):
 
     export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
     make -f Makefile.app
 
-Linux (needs `libsdl2-dev libsdl2-ttf-dev libcurl4-openssl-dev`):
+Linux (needs `libsdl2-dev libsdl2-ttf-dev libcurl4-openssl-dev libgl-dev` and a
+display with OpenGL 3.3):
 
     cmake -S . -B build -G Ninja && ninja -C build
     ./build/guzic --windowed
@@ -146,15 +152,22 @@ Homebrew Launcher (`homebrew.js`).
    `build-app/PPSA84851/eboot.bin` attached under the name `eboot.bin`.
 
 Consoles see the new version in settings under "software update". The update
-replaces the program only; new fonts or other files in `assets/` still need a
-`make -f Makefile.app deploy`.
+replaces the program only; new fonts or other files in `assets/`, and changes
+to `param.json`, still need a `make -f Makefile.app deploy`.
+
+## Licence
+
+GuZic is free software under the GNU General Public License, version 3 or
+later; see `LICENSE`. The PS5 build links the ps5-opengl kit (Mesa adapted to
+the PS5's graphics chip), which is under that licence.
 
 ## Third-party code
 
 `vendor/` holds dr_mp3 and dr_flac (public domain / MIT-0), stb_image (public
 domain / MIT), cJSON (MIT) and Nayuki's QR Code generator (MIT). `assets/`
-holds Noto Sans (SIL Open Font License) and the curl project's CA certificate
-bundle. `app/start.c` and `app/heap.c` are adapted from the FLEX PS5 client.
+holds Noto Sans (SIL Open Font License), the curl project's CA certificate
+bundle, and `earth.jpg`, NASA's Blue Marble picture of the Earth (public
+domain). `app/start.c` and `app/heap.c` are adapted from the FLEX PS5 client.
 
 `src/milk.c` was written for GuZic by following the rendering steps and
 arithmetic of MilkDrop 2 (Copyright 2005-2013 Nullsoft, Inc.) as carried in

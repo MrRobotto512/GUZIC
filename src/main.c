@@ -22,7 +22,6 @@
 #define LIST_BOTTOM 900
 #define BAR_TOP 920
 
-static SDL_Window   *g_win;
 static SDL_Renderer *g_ren;
 static uint32_t      g_frame;
 
@@ -704,7 +703,7 @@ static void collection_play(void) {
 
 static const char *const g_viz_names[VIZ_COUNT] = {"zune", "winamp spectrum", "winamp oscilloscope",
                                                    "winamp fire", "warp",  "radial", "lyrics",
-                                                   "milkdrop"};
+                                                   "milkdrop", "ribbon", "nebula", "earth"};
 
 /* The visualizer's name, with the preset's where it has presets. */
 static const char *viz_label(void) {
@@ -912,9 +911,19 @@ static void viz_milk(void) {
   static SDL_Texture *tex;
   static int          tw, th;
   int                 w = 0, h = 0;
+  milk_use_gl(true);
+  static bool forced;
+  if (!forced && getenv("GUZIC_MILKPRESET")) milk_load_named(getenv("GUZIC_MILKPRESET")); /* developer aid */
+  forced = true;
   const uint32_t     *px = milk_render((float)g_ph / (float)g_pw, &w, &h);
+  gx_restore(); /* the engine drew with OpenGL directly */
   if (!px) {
     text_center(font(LIGHT, 30), T()->dim, g_py + g_ph / 2 - 20, "no MilkDrop presets could be loaded");
+    return;
+  }
+  if (milk_gl_texture()) {
+    SDL_Rect where = {g_px, g_py, g_pw, g_ph};
+    gx_draw_gl_texture(milk_gl_texture(), &where, false);
     return;
   }
   if (!tex || tw != w || th != h) {
@@ -976,6 +985,14 @@ static void draw_playing_winamp(const PlayerInfo *pi, const char *key) {
   case VIZ_FIRE:   viz_fire(); break;
   case VIZ_WARP:   viz_warp(); break;
   case VIZ_MILK:   viz_milk(); break;
+  case VIZ_RIBBON:
+  case VIZ_NEBULA:
+  case VIZ_EARTH: {
+    const unsigned char a[3] = {T()->a.r, T()->a.g, T()->a.b}, b[3] = {T()->b.r, T()->b.g, T()->b.b};
+    SDL_Rect            where = {g_px, g_py, g_pw, g_ph};
+    vizgl_draw(g_settings.visualizer - VIZ_RIBBON, &where, a, b);
+    break;
+  }
   case VIZ_RADIAL: viz_radial(pi, key); break;
   default:         viz_spectrum(); break;
   }
@@ -1645,8 +1662,13 @@ int main(int argc, char *argv[]) {
   settings_load();
 
   SDL_SetMainReady();
-  if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER | SDL_INIT_AUDIO |
-               SDL_INIT_GAMECONTROLLER) != 0) {
+  /* On the console the screen belongs to the graphics kit, not to SDL. */
+#ifdef DT_APP
+  const Uint32 video = 0;
+#else
+  const Uint32 video = SDL_INIT_VIDEO;
+#endif
+  if (SDL_Init(video | SDL_INIT_EVENTS | SDL_INIT_TIMER | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
     log_msg("SDL_Init failed: %s", SDL_GetError());
     return 1;
   }
@@ -1654,22 +1676,8 @@ int main(int argc, char *argv[]) {
     log_msg("TTF_Init failed: %s", TTF_GetError());
     return 1;
   }
-  g_win = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           windowed ? 1280 : W, windowed ? 720 : H,
-                           windowed ? SDL_WINDOW_RESIZABLE : 0);
-  if (!g_win) {
-    log_msg("SDL_CreateWindow failed: %s", SDL_GetError());
-    return 1;
-  }
-  /* The PS5 port of SDL renders in software, as the reference player does. */
-  SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
-  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-  g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE | SDL_RENDERER_PRESENTVSYNC);
-  if (!g_ren) {
-    log_msg("SDL_CreateRenderer failed: %s", SDL_GetError());
-    return 1;
-  }
-  SDL_RenderSetLogicalSize(g_ren, W, H);
+  g_ren = gx_init(APP_NAME, W, H, windowed, selftest != NULL);
+  if (!g_ren) return 1;
 
   srand((unsigned)time(NULL));
   http_init();
@@ -1682,6 +1690,23 @@ int main(int argc, char *argv[]) {
   g_was_signed = auth_state() == AUTH_OK;
   ensure_source();
   update_check(); /* quietly, so a new version can be announced */
+  {
+    /* Developer aid: a file named "glbench" in the data folder has the app
+       time the graphics chip's operations at start-up. */
+    char  bench[600];
+    data_path(bench, sizeof bench, "glbench");
+    char *flag = read_file(bench, NULL);
+    if (flag || getenv("GUZIC_GLBENCH")) {
+      free(flag);
+      remove(bench);
+      gl_benchmark(W, H);
+    }
+  }
+  if (getenv("GUZIC_MILKCHECK")) { /* developer aid: which presets load on the graphics chip */
+    milk_use_gl(true);
+    milk_check_dir(getenv("GUZIC_MILKCHECK"));
+    return 0;
+  }
   {
     /* Developer aid: a file named "milkbench" in the data folder has the
        MilkDrop engine time a spread of presets at start-up. */
@@ -1829,6 +1854,8 @@ int main(int argc, char *argv[]) {
         running = false;
       }
     }
+    double drawn_ms = (double)(SDL_GetPerformanceCounter() - frame_start) * 1000.0 /
+                      (double)SDL_GetPerformanceFrequency();
     SDL_RenderPresent(g_ren);
 
     if (lively) {
@@ -1838,11 +1865,14 @@ int main(int argc, char *argv[]) {
       double ms = (double)(SDL_GetPerformanceCounter() - frame_start) * 1000.0 /
                   (double)SDL_GetPerformanceFrequency();
       if (ms < 14.0) SDL_Delay((Uint32)(16.0 - ms));
-      perf_sum += ms;
+      static double drawn_sum;
+      static int    commands;
+      perf_sum += ms, drawn_sum += drawn_ms, commands += gx_stats();
       if (ms > perf_worst) perf_worst = ms;
-      if (++perf_frames == 600) {
-        log_msg("perf: %s: %.1f ms a frame to draw, worst %.1f", g_viz_names[g_settings.visualizer],
-                perf_sum / perf_frames, perf_worst);
+      if (++perf_frames == 300) {
+        log_msg("perf: %s: %.1f ms a frame (%.1f to draw, the rest waiting for the screen), worst %.1f, %d drawing commands a frame",
+                viz_label(), perf_sum / perf_frames, drawn_sum / perf_frames, perf_worst, commands / perf_frames);
+        drawn_sum = 0, commands = 0;
         perf_sum = perf_worst = 0;
         perf_frames = 0;
       }
@@ -1858,6 +1888,7 @@ int main(int argc, char *argv[]) {
   sync_stop();
   player_shutdown();
   art_shutdown();
+  gx_shutdown();
   TTF_Quit();
   SDL_Quit();
   return 0;

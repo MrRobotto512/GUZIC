@@ -17,6 +17,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,8 +145,15 @@ typedef struct {
   Node *body;
 } Func;
 
+typedef struct {
+  int slot;
+  Ty  ty;
+} VarInfo;
+
 struct Shader {
   Node *all, *init, *body;
+  VarInfo *vars; /* every variable, for the translation to GLSL */
+  int   nvars, capvars;
   int   nslots;
   bool  blur[3], rad, ang;
   Func *funcs;
@@ -404,6 +412,11 @@ static Sym *add_sym(const char *name, int kind, Ty ty) {
   s->kind = kind, s->ty = ty, s->depth = C.depth;
   if (kind == 0) {
     s->slot = C.nslots;
+    if (C.sh) {
+      Shader *sh = C.sh;
+      if (sh->nvars == sh->capvars) sh->capvars = sh->capvars ? sh->capvars * 2 : 64, sh->vars = realloc(sh->vars, (size_t)sh->capvars * sizeof(VarInfo));
+      sh->vars[sh->nvars].slot = s->slot, sh->vars[sh->nvars].ty = ty, sh->nvars++;
+    }
     C.nslots += ty.n;
     if (C.nslots > MAX_SLOTS) fail("too many variables%s", "");
   }
@@ -1092,6 +1105,7 @@ void shader_free(Shader *s) {
     free(n);
   }
   free(s->funcs);
+  free(s->vars);
   free(s);
 }
 
@@ -1809,4 +1823,447 @@ void shader_run(const Shader *s, const ShaderEnv *env, int worker, int n, const 
     int bi = b[i] > 0 ? (b[i] < 1 ? (int)(b[i] * 255.0f + 0.5f) : 255) : 0;
     out[i] = 0xFF000000u | (uint32_t)ri << 16 | (uint32_t)gi << 8 | (uint32_t)bi;
   }
+}
+
+/* ------------------------------------------------- translation to GLSL */
+
+/* For the graphics chip the shader is not run here but rewritten in OpenGL's
+   shading language. Variables become v<slot>, functions f<n>; MilkDrop's
+   built-in values arrive as one array of numbers, E[], laid out exactly like
+   ShaderEnv, so no table of names is needed. Values keep this file's rules:
+   comparisons give 1.0 or 0.0, and sizes are matched explicitly, because GLSL
+   does not shorten or widen vectors by itself as HLSL does. */
+
+typedef struct {
+  char  *s;
+  size_t n, cap;
+  const Shader *sh;
+  int    tex[24], ntex; /* the (kind | flags) of each sampler used */
+  bool   bad;
+} Out;
+
+int g_bad_at; /* where the translation gave up, for the log */
+
+static void sp(Out *o, const char *fmt, ...) {
+  char    buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int len = vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (len < 0) return;
+  if ((size_t)len >= sizeof buf) len = (int)sizeof buf - 1;
+  if (o->n + (size_t)len + 1 > o->cap) o->cap = (o->cap + (size_t)len) * 2 + 256, o->s = realloc(o->s, o->cap);
+  memcpy(o->s + o->n, buf, (size_t)len + 1);
+  o->n += (size_t)len;
+}
+
+static const char *gl_type(Ty t) {
+  static const char *vec[] = {"float", "float", "vec2", "vec3", "vec4"};
+  static char        mat[16];
+  if (!t.rows) return vec[t.n <= 4 ? t.n : 4];
+  if (t.rows == t.cols)
+    snprintf(mat, sizeof mat, "mat%d", t.rows);
+  else
+    snprintf(mat, sizeof mat, "mat%dx%d", t.cols, t.rows); /* GLSL names columns first */
+  return mat;
+}
+
+static void gl_expr(Out *o, const Node *x);
+
+/* x as exactly n values: a lone value repeated, a longer one cut short. */
+static void gl_as(Out *o, const Node *x, int n) {
+  int m = x->ty.n;
+  if (x->ty.rows || m == n) {
+    gl_expr(o, x);
+  } else if (m == 1) {
+    sp(o, "%s(", gl_type(tyv(n))), gl_expr(o, x), sp(o, ")");
+  } else if (m > n) {
+    sp(o, "("), gl_expr(o, x), sp(o, ").%.*s", n, "xyzw");
+  } else {
+    sp(o, "%s(", gl_type(tyv(n))), gl_expr(o, x);
+    for (int i = m; i < n; i++) sp(o, ", 0.0");
+    sp(o, ")");
+  }
+}
+
+static void gl_num(Out *o, float k) {
+  char buf[40];
+  snprintf(buf, sizeof buf, "%.9g", (double)k);
+  if (!strpbrk(buf, ".eEn")) strcat(buf, ".0"); /* GLSL wants 2.0, not 2 */
+  if (strpbrk(buf, "n")) snprintf(buf, sizeof buf, "0.0");
+  sp(o, k < 0 ? "(%s)" : "%s", buf);
+}
+
+static void gl_call(Out *o, const Node *x) {
+  static const char *one[] = {"sin", "cos", "tan", "asin", "acos", "atan", NULL, NULL, "exp", "exp2", NULL, NULL,
+                              NULL, "abs", "sign", "floor", "ceil", "fract", NULL, "trunc", NULL, "radians",
+                              "degrees", "sinh", "cosh", "tanh", NULL};
+  int fn = x->fn, n = x->ty.n;
+  Ty  ta = x->a->ty, tb = x->b ? x->b->ty : tyv(1);
+#define A gl_as(o, x->a, n)
+#define B gl_as(o, x->b, n)
+#define C3 gl_as(o, x->c, n)
+  if (fn <= F_ZERO && one[fn]) {
+    sp(o, "%s(", one[fn]), A, sp(o, ")");
+    return;
+  }
+  switch (fn) {
+  case F_SQRT:  sp(o, "sqrt(max("), A, sp(o, ", 0.0))"); break;
+  case F_RSQRT: sp(o, "inversesqrt(max("), A, sp(o, ", 1e-20))"); break;
+  case F_LOG:   sp(o, "log(max("), A, sp(o, ", 1e-20))"); break;
+  case F_LOG2:  sp(o, "log2(max("), A, sp(o, ", 1e-20))"); break;
+  case F_LOG10: sp(o, "(log(max("), A, sp(o, ", 1e-20)) / 2.302585093)"); break;
+  case F_ROUND: sp(o, "floor("), A, sp(o, " + 0.5)"); break;
+  case F_SAT:   sp(o, "clamp("), A, sp(o, ", 0.0, 1.0)"); break;
+  case F_ZERO:  sp(o, "("), A, sp(o, " * 0.0)"); break;
+  case F_ATAN2: sp(o, "atan("), A, sp(o, ", "), B, sp(o, ")"); break;
+  case F_POW:   sp(o, "pow(abs("), A, sp(o, "), "), B, sp(o, ")"); break;
+  case F_MIN:   sp(o, "min("), A, sp(o, ", "), B, sp(o, ")"); break;
+  case F_MAX:   sp(o, "max("), A, sp(o, ", "), B, sp(o, ")"); break;
+  case F_FMOD:  sp(o, "fmodh("), A, sp(o, ", "), B, sp(o, ")"); break;
+  case F_STEP:  sp(o, "step("), A, sp(o, ", "), B, sp(o, ")"); break;
+  case F_LERP:  sp(o, "mix("), A, sp(o, ", "), B, sp(o, ", "), C3, sp(o, ")"); break;
+  case F_CLAMP: sp(o, "clamp("), A, sp(o, ", "), B, sp(o, ", "), C3, sp(o, ")"); break;
+  case F_SMOOTH: sp(o, "smoothstep("), A, sp(o, ", "), B, sp(o, ", "), C3, sp(o, ")"); break;
+  case F_DOT:
+  case F_DISTANCE: {
+    int d = ta.n == 1 ? tb.n : tb.n == 1 ? ta.n : ta.n < tb.n ? ta.n : tb.n;
+    if (d == 1 && fn == F_DOT)
+      sp(o, "("), gl_expr(o, x->a), sp(o, " * "), gl_expr(o, x->b), sp(o, ")");
+    else
+      sp(o, fn == F_DOT ? "dot(" : "distance("), gl_as(o, x->a, d), sp(o, ", "), gl_as(o, x->b, d), sp(o, ")");
+    break;
+  }
+  case F_LENGTH:    sp(o, "length("), gl_expr(o, x->a), sp(o, ")"); break;
+  case F_NORMALIZE: sp(o, "normalize("), gl_expr(o, x->a), sp(o, ")"); break;
+  case F_CROSS:     sp(o, "cross("), gl_as(o, x->a, 3), sp(o, ", "), gl_as(o, x->b, 3), sp(o, ")"); break;
+  case F_REFLECT:   sp(o, "reflect("), A, sp(o, ", "), B, sp(o, ")"); break;
+  case F_ANY:
+  case F_ALL:
+    if (ta.n == 1)
+      sp(o, "float("), gl_expr(o, x->a), sp(o, " != 0.0)");
+    else
+      sp(o, "float(%s(notEqual(", fn == F_ANY ? "any" : "all"), gl_expr(o, x->a), sp(o, ", %s(0.0))))", gl_type(ta));
+    break;
+  case F_MUL:
+    if (!ta.rows && !tb.rows)
+      sp(o, "("), A, sp(o, " * "), B, sp(o, ")");
+    else if (ta.rows && tb.rows)
+      sp(o, "("), gl_expr(o, x->a), sp(o, " * "), gl_expr(o, x->b), sp(o, ")");
+    else if (ta.rows && tb.n == 1)
+      sp(o, "("), gl_expr(o, x->a), sp(o, " * "), gl_expr(o, x->b), sp(o, ")");
+    else if (!ta.rows)
+      sp(o, "("), gl_as(o, x->a, tb.rows), sp(o, " * "), gl_expr(o, x->b), sp(o, ")");
+    else
+      sp(o, "("), gl_expr(o, x->a), sp(o, " * "), gl_as(o, x->b, ta.cols), sp(o, ")");
+    break;
+  case F_FFT:    sp(o, "fftv("), gl_as(o, x->a, 1), sp(o, ")"); break;
+  case F_FFT_HZ: sp(o, "fftv("), gl_as(o, x->a, 1), sp(o, " / 24000.0)"); break;
+  default: o->bad = true, g_bad_at = __LINE__;
+  }
+#undef A
+#undef B
+#undef C3
+}
+
+static void gl_lvalue(Out *o, const Node *x) { /* x: an N_ASSIGN */
+  const VarInfo *var = NULL;
+  for (int i = 0; i < o->sh->nvars; i++)
+    if (o->sh->vars[i].slot == x->slot) var = &o->sh->vars[i];
+  if (!var) {
+    o->bad = true, g_bad_at = __LINE__;
+    return;
+  }
+  sp(o, "v%d", x->slot);
+  bool whole = x->fn == var->ty.n;
+  for (int k = 0; k < x->fn && whole && x->fn <= 4; k++) whole = x->sw[k] == k;
+  if (!whole && x->fn <= 4 && var->ty.n > 1) {
+    sp(o, ".");
+    for (int k = 0; k < x->fn; k++) sp(o, "%c", "xyzw"[x->sw[k] & 3]);
+  }
+}
+
+static void gl_expr(Out *o, const Node *x) {
+  int n = x->ty.n;
+  switch (x->op) {
+  case N_CONST: gl_num(o, x->k[0]); break;
+  case N_CONST4:
+    if (n == 1) {
+      gl_num(o, x->k[0]);
+      break;
+    }
+    sp(o, "%s(", gl_type(x->ty));
+    for (int k = 0; k < n; k++) sp(o, k ? ", " : ""), gl_num(o, x->k[k]);
+    sp(o, ")");
+    break;
+  case N_VAR: sp(o, "v%d", x->slot); break;
+  case N_UNI:
+    if (x->ty.rows) { /* E holds it row by row; GLSL builds column by column */
+      sp(o, "%s(", gl_type(x->ty));
+      for (int c = 0; c < x->ty.cols; c++)
+        for (int r = 0; r < x->ty.rows; r++) sp(o, "%sE[%d]", c || r ? ", " : "", x->slot + r * x->ty.cols + c);
+      sp(o, ")");
+    } else if (n == 1) {
+      sp(o, "E[%d]", x->slot);
+    } else {
+      sp(o, "%s(", gl_type(x->ty));
+      for (int k = 0; k < n; k++) sp(o, "%sE[%d]", k ? ", " : "", x->slot + k);
+      sp(o, ")");
+    }
+    break;
+  case N_ROW:
+    sp(o, "%s(", gl_type(x->ty));
+    for (int c = 0; c < x->a->ty.cols; c++) sp(o, c ? ", " : ""), sp(o, "("), gl_expr(o, x->a), sp(o, ")[%d][%d]", c, x->fn);
+    sp(o, ")");
+    break;
+  case N_TEXSIZE: sp(o, "TS[%d]", x->fn < 0 ? 0 : x->fn); break;
+  case N_SWIZ:
+    if (x->a->ty.n == 1) {
+      sp(o, "%s(", gl_type(x->ty)), gl_expr(o, x->a), sp(o, ")");
+    } else {
+      sp(o, "("), gl_expr(o, x->a), sp(o, ").");
+      for (int k = 0; k < n; k++) sp(o, "%c", "xyzw"[x->sw[k] & 3]);
+    }
+    break;
+  case N_NEG: sp(o, "(-"), gl_expr(o, x->a), sp(o, ")"); break;
+  case N_NOT:
+    if (n == 1)
+      sp(o, "float("), gl_expr(o, x->a), sp(o, " == 0.0)");
+    else
+      sp(o, "%s(equal(", gl_type(x->ty)), gl_expr(o, x->a), sp(o, ", %s(0.0)))", gl_type(x->ty));
+    break;
+  case N_BIN: {
+    static const char *arith[] = {"+", "-", "*", "/"};
+    static const char *cmp1[]  = {"<", ">", "<=", ">=", "==", "!="};
+    static const char *cmpn[]  = {"lessThan", "greaterThan", "lessThanEqual", "greaterThanEqual", "equal", "notEqual"};
+    int  op  = x->sub;
+    bool mat = x->a->ty.rows || x->b->ty.rows;
+    if (op <= B_DIV) {
+      sp(o, "(");
+      if (mat) gl_expr(o, x->a); else gl_as(o, x->a, n);
+      sp(o, " %s ", arith[op]);
+      if (mat) gl_expr(o, x->b); else gl_as(o, x->b, n);
+      sp(o, ")");
+    } else if (op == B_MOD) {
+      sp(o, "fmodh("), gl_as(o, x->a, n), sp(o, ", "), gl_as(o, x->b, n), sp(o, ")");
+    } else if (op <= B_NE) {
+      if (n == 1)
+        sp(o, "float("), gl_as(o, x->a, 1), sp(o, " %s ", cmp1[op - B_LT]), gl_as(o, x->b, 1), sp(o, ")");
+      else
+        sp(o, "%s(%s(", gl_type(x->ty), cmpn[op - B_LT]), gl_as(o, x->a, n), sp(o, ", "), gl_as(o, x->b, n), sp(o, "))");
+    } else if (n == 1) {
+      sp(o, "float("), gl_as(o, x->a, 1), sp(o, " != 0.0 %s ", op == B_AND ? "&&" : "||"), gl_as(o, x->b, 1), sp(o, " != 0.0)");
+    } else if (op == B_AND) {
+      sp(o, "%s(notEqual(", gl_type(x->ty)), gl_as(o, x->a, n), sp(o, " * "), gl_as(o, x->b, n), sp(o, ", %s(0.0)))", gl_type(x->ty));
+    } else {
+      sp(o, "%s(notEqual(abs(", gl_type(x->ty)), gl_as(o, x->a, n), sp(o, ") + abs("), gl_as(o, x->b, n), sp(o, "), %s(0.0)))", gl_type(x->ty));
+    }
+    break;
+  }
+  case N_SEL:
+    if (x->a->ty.n == 1) {
+      sp(o, "("), gl_expr(o, x->a), sp(o, " != 0.0 ? "), gl_as(o, x->b, n), sp(o, " : "), gl_as(o, x->c, n), sp(o, ")");
+    } else {
+      sp(o, "mix("), gl_as(o, x->c, n), sp(o, ", "), gl_as(o, x->b, n);
+      sp(o, ", %s(notEqual(", gl_type(tyv(n))), gl_as(o, x->a, n), sp(o, ", %s(0.0))))", gl_type(tyv(n)));
+    }
+    break;
+  case N_CALL: gl_call(o, x); break;
+  case N_TEX: {
+    int at = -1, kind = x->fn & 0xFF;
+    for (int i = 0; i < o->ntex; i++)
+      if (o->tex[i] == x->fn) at = i;
+    if (at < 0 && o->ntex < 24) at = o->ntex, o->tex[o->ntex++] = x->fn;
+    if (at < 0) {
+      o->bad = true, g_bad_at = __LINE__;
+      break;
+    }
+    bool vol = kind == TEX_VOL_LQ || kind == TEX_VOL_HQ, rgb = kind <= TEX_BLUR3;
+    sp(o, rgb ? "vec4(texture(S%d, " : "texture(S%d, ", at), gl_as(o, x->a, vol ? 3 : 2), sp(o, rgb ? ").rgb, 1.0)" : ")");
+    break;
+  }
+  case N_CTOR:
+    if (x->ty.rows) {
+      if (x->nargs == 1 && x->args[0]->ty.n == 1) { /* one number: every entry */
+        sp(o, "(%s(1.0) * ", gl_type(x->ty)), gl_expr(o, x->args[0]), sp(o, ")");
+        break;
+      }
+      /* the values come row by row; GLSL wants them column by column */
+      const Node *from[16];
+      int         part[16], total = 0;
+      for (int j = 0; j < x->nargs; j++)
+        for (int k = 0; k < x->args[j]->ty.n && total < 16; k++) from[total] = x->args[j], part[total] = k, total++;
+      if (total < x->ty.n) {
+        o->bad = true, g_bad_at = __LINE__;
+        break;
+      }
+      sp(o, "%s(", gl_type(x->ty));
+      for (int c = 0; c < x->ty.cols; c++)
+        for (int r = 0; r < x->ty.rows; r++) {
+          int at = r * x->ty.cols + c;
+          sp(o, c || r ? ", " : "");
+          if (from[at]->ty.n == 1)
+            gl_expr(o, from[at]);
+          else if (from[at]->ty.rows)
+            sp(o, "("), gl_expr(o, from[at]), sp(o, ")[%d][%d]", part[at] % from[at]->ty.cols, part[at] / from[at]->ty.cols);
+          else
+            sp(o, "("), gl_expr(o, from[at]), sp(o, ").%c", "xyzw"[part[at] & 3]);
+        }
+      sp(o, ")");
+      break;
+    }
+    if (n == 1) {
+      gl_as(o, x->args[0], 1);
+      break;
+    }
+    sp(o, "%s(", gl_type(x->ty));
+    for (int j = 0, got = 0; j < x->nargs && got < n; got += x->args[j]->ty.n, j++) sp(o, j ? ", " : ""), gl_expr(o, x->args[j]);
+    sp(o, ")");
+    break;
+  case N_CAST:
+    if (x->ty.rows) {
+      sp(o, "%s(", gl_type(x->ty)), gl_expr(o, x->a), sp(o, ")");
+    } else if (x->sub) {
+      sp(o, "trunc("), gl_as(o, x->a, n), sp(o, ")");
+    } else
+      gl_as(o, x->a, n);
+    break;
+  case N_UCALL: {
+    const Func *f = &o->sh->funcs[x->fn];
+    sp(o, "f%d(", x->fn);
+    for (int j = 0; j < f->nparams; j++) sp(o, j ? ", " : ""), gl_as(o, x->args[j], f->pty[j].n);
+    sp(o, ")");
+    break;
+  }
+  case N_ASSIGN: {
+    static const char *ops[] = {"=", "+=", "-=", "*=", "/="};
+    int cnt = x->fn;
+    sp(o, "(");
+    gl_lvalue(o, x);
+    if (x->sub - 1 == B_MOD) {
+      sp(o, " = fmodh("), gl_lvalue(o, x), sp(o, ", "), gl_as(o, x->a, cnt > 4 ? x->a->ty.n : cnt), sp(o, "))");
+      break;
+    }
+    if (x->sub > 5) {
+      o->bad = true, g_bad_at = __LINE__;
+      break;
+    }
+    sp(o, " %s ", ops[x->sub]);
+    if (cnt > 4) gl_expr(o, x->a); else gl_as(o, x->a, cnt);
+    sp(o, ")");
+    break;
+  }
+  default: o->bad = true, g_bad_at = __LINE__;
+  }
+}
+
+static void gl_block(Out *o, const Node *st, const Func *fn);
+
+static void gl_one(Out *o, const Node *st, const Func *fn) { /* a statement on its own, as a block */
+  sp(o, "{\n");
+  if (st) {
+    if (st->op == S_BLOCK)
+      gl_block(o, st->a, fn);
+    else {
+      Node one = *st;
+      one.next = NULL;
+      gl_block(o, &one, fn);
+    }
+  }
+  sp(o, "}\n");
+}
+
+static void gl_block(Out *o, const Node *st, const Func *fn) {
+  for (; st && !o->bad; st = st->next) {
+    switch (st->op) {
+    case S_EXPR:
+      if (st->a && (st->a->op == N_ASSIGN || st->a->op == N_UCALL)) gl_expr(o, st->a), sp(o, ";\n");
+      break;
+    case S_BLOCK: sp(o, "{\n"), gl_block(o, st->a, fn), sp(o, "}\n"); break;
+    case S_IF:
+      sp(o, "if ("), gl_as(o, st->a, 1), sp(o, " != 0.0) ");
+      gl_one(o, st->b, fn);
+      if (st->c) sp(o, "else "), gl_one(o, st->c, fn);
+      break;
+    case S_LOOP:
+      sp(o, "for (int guard = 0; guard < 512 && "), gl_as(o, st->a, 1), sp(o, " != 0.0; guard++) {\n");
+      gl_one(o, st->b, fn);
+      gl_block(o, st->c, fn);
+      sp(o, "}\n");
+      break;
+    case S_RETURN:
+      if (st->a && fn && fn->ret.n)
+        sp(o, "return "), gl_as(o, st->a, fn->ret.n), sp(o, ";\n");
+      else
+        sp(o, "return;\n");
+      break;
+    case S_BREAK: sp(o, "break;\n"); break;
+    }
+  }
+}
+
+/* The shader as a GLSL fragment shader, malloc'd; NULL if it uses something
+   that has no translation. `tex` gets the texture each sampler S<i> wants. */
+char *shader_glsl(const Shader *s, int tex[24], int *ntex) {
+  Out body = {0}, head = {0};
+  body.sh = head.sh = s;
+  for (int i = 0; i < s->nfuncs && !body.bad; i++) {
+    const Func *f = &s->funcs[i];
+    sp(&body, "%s f%d(", f->ret.n ? gl_type(f->ret) : "void", i);
+    for (int j = 0; j < f->nparams; j++) sp(&body, "%s%s a%d", j ? ", " : "", gl_type(f->pty[j]), j);
+    sp(&body, ") {\n");
+    for (int j = 0; j < f->nparams; j++) sp(&body, "v%d = a%d;\n", f->pslot[j], j);
+    gl_block(&body, f->body, f);
+    if (f->ret.n) sp(&body, "return %s(0.0);\n", gl_type(f->ret));
+    sp(&body, "}\n");
+  }
+  sp(&body, "void main() {\nv0 = uv_in; v2 = uvo_in;\n"
+            "vec2 d_ = vec2((uvo_in.x * 2.0 - 1.0) * asp.x, (1.0 - uvo_in.y * 2.0) * asp.y);\n"
+            "v4 = length(d_); v5 = atan(d_.y, d_.x);\n");
+  gl_block(&body, s->init, NULL);
+  gl_block(&body, s->body ? s->body->a : NULL, NULL);
+  sp(&body, "o = vec4(v6, 1.0);\n}\n");
+
+  sp(&head, "#version 330 core\nuniform float E[%d];\nuniform vec4 TS[16];\nuniform vec2 asp;\n"
+            "in vec2 uv_in;\nin vec2 uvo_in;\nout vec4 o;\n", (int)(offsetof(ShaderEnv, main) / sizeof(float)));
+  for (int i = 0; i < body.ntex; i++) {
+    int kind = body.tex[i] & 0xFF;
+    sp(&head, "uniform %s S%d;\n", kind == TEX_VOL_LQ || kind == TEX_VOL_HQ ? "sampler3D" : "sampler2D", i);
+  }
+  sp(&head, "float fmodh(float a, float b) { return a - b * trunc(a / b); }\n"
+            "vec2 fmodh(vec2 a, vec2 b) { return a - b * trunc(a / b); }\n"
+            "vec3 fmodh(vec3 a, vec3 b) { return a - b * trunc(a / b); }\n"
+            "vec4 fmodh(vec4 a, vec4 b) { return a - b * trunc(a / b); }\n"
+            "float fftv(float p) { p = clamp(p, 0.0, 1.0) * 510.99; int i = int(p); return mix(E[%d + i], E[%d + i + 1], p - float(i)); }\n",
+     (int)(offsetof(ShaderEnv, fft) / sizeof(float)), (int)(offsetof(ShaderEnv, fft) / sizeof(float)));
+  for (int i = 0; i < s->nvars; i++) {
+    Ty t = s->vars[i].ty;
+    sp(&head, "%s v%d = %s(0.0);\n", gl_type(t), s->vars[i].slot, gl_type(t));
+  }
+  if (body.bad) {
+    free(body.s), free(head.s);
+    return NULL;
+  }
+  sp(&head, "%s", "");
+  size_t total = head.n + body.n + 1;
+  char  *out   = malloc(total);
+  memcpy(out, head.s, head.n);
+  memcpy(out + head.n, body.s ? body.s : "", body.n + (body.s ? 1 : 0));
+  out[total - 1] = 0;
+  memcpy(tex, body.tex, sizeof body.tex);
+  *ntex = body.ntex;
+  free(body.s), free(head.s);
+  return out;
+}
+
+/* The noise pictures, for milkgl.c to hand to the graphics chip. */
+const uint8_t *shader_noise(int kind, int *size, bool *volume) {
+  *volume = kind >= TEX_VOL_LQ;
+  *size   = *volume || kind == TEX_NOISE_LITE ? 32 : 256;
+  return *volume ? g_vol[kind - TEX_VOL_LQ] : g_noise[kind - TEX_NOISE_LQ];
+}
+
+const uint8_t *shader_texture_pixels(int slot, int *w, int *h) {
+  if (slot < 0 || slot >= USER_TEX || !g_user[slot].px) return NULL;
+  return *w = g_user[slot].w, *h = g_user[slot].h, g_user[slot].px;
 }

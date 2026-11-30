@@ -21,6 +21,21 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
+/* The bench draws in software only; these stand in for the graphics chip's side. */
+#include "../src/milk.h"
+bool     mgl_begin(int w, int h, int ow, int oh) { (void)w, (void)h, (void)ow, (void)oh; return false; }
+bool     mgl_preset(const Shader *a, const Shader *b, char *why, size_t n) { (void)a, (void)b, (void)why, (void)n; return false; }
+void     mgl_onto_previous(void) {}
+void     mgl_warp(const float *gu, const float *gv, int gx, int gy, const ShaderEnv *e, bool blur, float decay, bool wrap) {
+  (void)gu, (void)gv, (void)gx, (void)gy, (void)e, (void)blur, (void)decay, (void)wrap;
+}
+void     mgl_triangle(const float a[8], const float b[8], const float c[8], bool add, bool t) { (void)a, (void)b, (void)c, (void)add, (void)t; }
+void     mgl_line(float a, float b, float c, float d, const int e[4], const int f[4], bool g) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f, (void)g; }
+void     mgl_rect(float a, float b, float c, float d, const int e[4], bool f) { (void)a, (void)b, (void)c, (void)d, (void)e, (void)f; }
+void     mgl_flush(void) {}
+void     mgl_profile(bool on) { (void)on; }
+unsigned mgl_show(const ShaderEnv *e, const float p[8]) { (void)e, (void)p; return 0; }
+
 Config   g_cfg;
 Settings g_settings;
 static bool g_quiet;

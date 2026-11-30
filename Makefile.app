@@ -23,19 +23,24 @@ PS5_HOST     ?= 192.168.1.163
 PS5_FTP_PORT ?= 2121
 
 APP_KIT  ?= $(HOME)/ps5-app-kit
+# The ps5-opengl kit (github.com/BlackBearRevived/ps5-opengl, GPL-3.0): the
+# unpacked release archive. It drives the console's graphics chip.
+GL_SDK   ?= $(HOME)/ref/ps5-gl-sdk/ps5-opengl-sdk-1.0.4
+GL_PFX   := $(GL_SDK)/sdk
 APP_ID   ?= PPSA84851
 OUT      ?= build-app
 APP_OUT  := $(OUT)/$(APP_ID)
 APP_TOOL := $(APP_KIT)/build/host/ps5-native-tool
 
 SRCS := src/main.c src/util.c src/http.c src/auth.c src/library.c src/sync.c \
-        src/player.c src/picker.c src/tags.c src/viz.c src/art.c src/update.c src/warp.c src/lyrics.c src/milk.c src/eel.c src/shader.c src/dr_impl.c vendor/cJSON.c vendor/qrcodegen.c \
+        src/player.c src/picker.c src/tags.c src/viz.c src/art.c src/update.c src/warp.c src/lyrics.c src/milk.c src/eel.c src/shader.c src/gx.c src/milkgl.c src/vizgl.c src/glbench.c src/dr_impl.c vendor/cJSON.c vendor/qrcodegen.c \
         app/start.c app/heap.c
 OBJS := $(patsubst %.c,$(OUT)/obj/%.o,$(SRCS))
 
 SDL2_CONFIG := $(PS5_PAYLOAD_SDK)/bin/prospero-sdl2-config
 
 CFLAGS += -O2 -std=gnu11 -D_GNU_SOURCE -DDT_APP -DDT_APP_ID=\"$(APP_ID)\" -Isrc -Ivendor \
+          -DGL_GLEXT_PROTOTYPES=1 -I$(GL_PFX)/include \
           $(shell $(SDL2_CONFIG) --cflags) \
           $(shell $(PKG_CONFIG) --cflags libcurl freetype2)
 LIBS   := $(shell $(SDL2_CONFIG) --libs) -lSDL2_ttf \
@@ -50,7 +55,7 @@ APP_SYS  := -lkernel -lSceLibcInternal -lSceNet
 APP_WRAP := sceKeyboardInit sceKeyboardOpen sceKeyboardClose sceKeyboardReadState \
             sceImeDialogInit sceImeDialogGetStatus sceImeDialogGetResult sceImeDialogTerm \
             sceKernelAllocateMainDirectMemory sceVideoOutOpen \
-            malloc calloc realloc posix_memalign free fcntl
+            malloc calloc realloc posix_memalign free malloc_usable_size fcntl
 
 all: $(APP_OUT)/eboot.bin
 
@@ -64,13 +69,35 @@ $(OUT)/obj/vendor/%.o: CFLAGS += -Wno-unreachable-code-generic-assoc
 # processor is a Zen 2, and telling the compiler so lets it do eight at once.
 $(OUT)/obj/src/shader.o $(OUT)/obj/src/milk.o: CFLAGS += -O3 -march=znver2 -fno-math-errno
 
-$(OUT)/pie.elf: $(OBJS) app/symbols.map
-	$(LD) -T $(APP_KIT)/tooling/native/ps5-pie.ld --version-script app/symbols.map -e _start \
-	    $(addprefix --wrap=,$(APP_WRAP)) -o $@ \
-	    $(OBJS) --start-group $(APP_LIBS) --end-group -lSceSysmodule -lSceRandom --as-needed $(APP_SYS) -lc
+# Link stubs for the two system graphics modules, built from the kit's sources.
+$(OUT)/stubs/libSceAgc.so: $(GL_SDK)/native-app/agc_link_stub.c
+	@mkdir -p $(OUT)/stubs
+	$(CC) -O2 -fPIC -c -o $(OUT)/stubs/agc.o $<
+	$(LD) --shared -soname libSceAgc.prx -o $@ $(OUT)/stubs/agc.o
+$(OUT)/stubs/libSceAgcDriver.so: $(GL_SDK)/native-app/agc_driver_link_stub.c
+	@mkdir -p $(OUT)/stubs
+	$(CC) -O2 -fPIC -c -o $(OUT)/stubs/agcdriver.o $<
+	$(LD) --shared -soname libSceAgcDriver.prx -o $@ $(OUT)/stubs/agcdriver.o
+GL_STUBS := $(OUT)/stubs/libSceAgc.so $(OUT)/stubs/libSceAgcDriver.so
+
+# The kit's C++ parts unwind through these markers.
+$(OUT)/pie.ld: $(APP_KIT)/tooling/native/ps5-pie.ld
+	@mkdir -p $(OUT)
+	( echo 'INCLUDE $(APP_KIT)/tooling/native/ps5-pie.ld'; \
+	  echo 'PROVIDE(__eh_frame_start = ADDR(.eh_frame));'; \
+	  echo 'PROVIDE(__eh_frame_end = ADDR(.eh_frame) + SIZEOF(.eh_frame));'; \
+	  echo 'PROVIDE(__eh_frame_hdr_start = ADDR(.eh_frame_hdr));'; \
+	  echo 'PROVIDE(__eh_frame_hdr_end = ADDR(.eh_frame_hdr) + SIZEOF(.eh_frame_hdr));' ) > $@
+
+$(OUT)/pie.elf: $(OBJS) app/symbols.map $(OUT)/pie.ld $(GL_STUBS)
+	$(LD) -T $(OUT)/pie.ld --version-script app/symbols.map -e _start --eh-frame-hdr \
+	    $(addprefix --wrap=,$(APP_WRAP)) -u ps5_agc_gate2_run -o $@ \
+	    $(OBJS) -L$(GL_PFX)/lib --start-group $(APP_LIBS) -lPS5OpenGL -lc++ -lc++abi -lunwind --end-group \
+	    $(GL_STUBS) -lSceVideoOut -lSceSystemService -lSceSysmodule -lSceRandom --as-needed $(APP_SYS) -lc
 
 $(APP_OUT)/eboot.bin: $(OUT)/pie.elf app/sce_sys/param.json app/sce_sys/icon0.png
-	$(APP_TOOL) link --in $< --out $(OUT)/eboot.elf --stub-dir $(PS5_SYSROOT)/lib \
+	mkdir -p $(OUT)/stubdir && cp -u $(PS5_SYSROOT)/lib/*.so $(OUT)/stubdir/ && cp $(GL_STUBS) $(OUT)/stubdir/
+	$(APP_TOOL) link --in $< --out $(OUT)/eboot.elf --stub-dir $(OUT)/stubdir \
 	    --module-sdk 0x02000009 --companion-sdk 0x08050001 --file-name eboot.elf
 	rm -rf $(APP_OUT)
 	mkdir -p $(APP_OUT)/sce_module $(APP_OUT)/sce_sys $(APP_OUT)/assets
@@ -78,11 +105,11 @@ $(APP_OUT)/eboot.bin: $(OUT)/pie.elf app/sce_sys/param.json app/sce_sys/icon0.pn
 	cp $(APP_KIT)/runtime/libc.prx $(APP_OUT)/sce_module/
 	sed 's/PPSA84851/$(APP_ID)/g' app/sce_sys/param.json > $(APP_OUT)/sce_sys/param.json
 	cp app/sce_sys/icon0.png app/sce_sys/pic0.png app/sce_sys/pic1.png $(APP_OUT)/sce_sys/
-	cp assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem $(APP_OUT)/assets/
+	cp assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem assets/earth.jpg $(APP_OUT)/assets/
 
 deploy: all
 	cd $(APP_OUT) && for f in eboot.bin sce_module/libc.prx sce_sys/param.json sce_sys/icon0.png sce_sys/pic0.png sce_sys/pic1.png \
-	    assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem; do \
+	    assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem assets/earth.jpg; do \
 	    curl -sS --ftp-create-dirs -T $$f ftp://$(PS5_HOST):$(PS5_FTP_PORT)/data/homebrew/$(APP_ID)/$$f || exit 1; \
 	done
 

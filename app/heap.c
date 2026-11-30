@@ -20,8 +20,8 @@
 
 
 #define MB ((size_t)1 << 20)
-#define HEAP_MAX (512 * MB)      /* far more than a music player holds */
-#define SCREEN_SPARE (128 * MB)  /* direct memory left for the screen (SDL takes 64 MB) */
+#define HEAP_MAX (384 * MB)      /* far more than a music player holds */
+#define SCREEN_SPARE (1024 * MB) /* direct memory left for the graphics chip and the screen */
 #define FLEXIBLE_SPARE (96 * MB) /* flexible memory left for threads and the system libraries */
 #define ALIGN (2 * MB)
 
@@ -160,6 +160,11 @@ void *__wrap_realloc(void *p, size_t size) {
     return q;
 }
 
+size_t __real_malloc_usable_size(const void *p);
+size_t __wrap_malloc_usable_size(const void *p) {
+    if (!p) return 0;
+    return ours(p) ? sceLibcMspaceMallocUsableSize((void *)p) : __real_malloc_usable_size(p);
+}
 const char *app_heap_desc(void) {
     pthread_once(&once, heap_init);
     return desc;

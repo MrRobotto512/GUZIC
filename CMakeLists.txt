@@ -26,6 +26,10 @@ add_executable(guzic
     src/milk.c
     src/eel.c
     src/shader.c
+    src/gx.c
+    src/milkgl.c
+    src/vizgl.c
+    src/glbench.c
     src/dr_impl.c
     vendor/cJSON.c
     vendor/qrcodegen.c
@@ -35,6 +39,6 @@ target_include_directories(guzic PRIVATE src vendor)
 target_compile_definitions(guzic PRIVATE _GNU_SOURCE)
 set_source_files_properties(src/main.c src/util.c src/http.c src/auth.c
                             src/library.c src/sync.c src/player.c src/picker.c
-                            src/tags.c src/viz.c src/update.c src/warp.c src/lyrics.c src/milk.c src/eel.c src/shader.c
+                            src/tags.c src/viz.c src/update.c src/warp.c src/lyrics.c src/milk.c src/eel.c src/shader.c src/gx.c
                             PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
-target_link_libraries(guzic PRIVATE PkgConfig::DEPS m)
+target_link_libraries(guzic PRIVATE PkgConfig::DEPS GL m)
