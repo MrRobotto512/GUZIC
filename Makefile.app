@@ -56,7 +56,7 @@ all: $(APP_OUT)/eboot.bin
 
 $(OUT)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 $(OUT)/obj/vendor/%.o: CFLAGS += -Wno-unreachable-code-generic-assoc
 
@@ -81,6 +81,9 @@ deploy: all
 	    assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem; do \
 	    curl -sS --ftp-create-dirs -T $$f ftp://$(PS5_HOST):$(PS5_FTP_PORT)/data/homebrew/$(APP_ID)/$$f || exit 1; \
 	done
+
+# rebuild what includes a header when the header changes
+-include $(OBJS:.o=.d)
 
 clean:
 	rm -rf $(OUT)

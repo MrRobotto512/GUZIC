@@ -1,21 +1,36 @@
+/*
+ * HTTPS requests through libcurl.
+ *
+ * Inside a PS5 app curl cannot start the helper thread it uses to look up
+ * host names ("getaddrinfo() thread failed to start"), so every request
+ * failed before it began. Host names are therefore looked up here, on the
+ * calling thread, and handed to curl ready-made (CURLOPT_RESOLVE). Redirects
+ * are followed here too, one request per hop, so each new host gets the same
+ * treatment.
+ */
 #include "app.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <curl/curl.h>
+
+#define MAX_HOPS 6
 
 static char g_ca_path[600];
 
 #ifdef DT_APP
-/*
- * Inside a PS5 app OpenSSL may find no source of randomness (it looks for
- * getentropy, a sysctl and /dev/urandom, which an app's sandbox may not
- * offer), and then every HTTPS request fails before it starts. When that
- * happens OpenSSL is pointed at the console's own secure random generator.
- */
+/* Should OpenSSL find no source of randomness inside the app's sandbox, it
+ * is pointed at the console's own secure generator. */
 #include <openssl/err.h>
 #include <openssl/rand.h>
 
@@ -38,10 +53,7 @@ static void sys_rand_cleanup(void) {}
 static void fix_randomness(void) {
   static const RAND_METHOD method = {sys_rand_seed, sys_rand_bytes, sys_rand_cleanup,
                                      sys_rand_add,  sys_rand_bytes, sys_rand_status};
-  if (RAND_status() == 1) {
-    log_msg("net: openssl has its own randomness");
-    return;
-  }
+  if (RAND_status() == 1) return;
   ERR_clear_error();
   unsigned char probe[16];
   if (!sceRandomGetRandomNumber || !sys_rand_bytes(probe, sizeof probe)) {
@@ -74,123 +86,213 @@ void http_init(void) {
   snprintf(g_ca_path, sizeof g_ca_path, "%s/cacert.pem", g_cfg.assets_dir);
 }
 
-static size_t write_buf(char *p, size_t size, size_t n, void *user) {
-  Buf   *b = user;
-  size_t k = size * n;
-  char  *d = realloc(b->data, b->len + k + 1);
+/* ------------------------------------------------------------ name lookups */
+
+typedef struct {
+  char   host[128], ip[48];
+  time_t when;
+} DnsEntry;
+
+static DnsEntry        g_dns[16];
+static pthread_mutex_t g_dns_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Looks up an IPv4 address for `host`, remembering answers for ten minutes. */
+static bool lookup(const char *host, char *ip, size_t n) {
+  time_t now = time(NULL);
+  pthread_mutex_lock(&g_dns_lock);
+  for (int i = 0; i < 16; i++)
+    if (!strcmp(g_dns[i].host, host) && now - g_dns[i].when < 600) {
+      snprintf(ip, n, "%s", g_dns[i].ip);
+      pthread_mutex_unlock(&g_dns_lock);
+      return true;
+    }
+  pthread_mutex_unlock(&g_dns_lock);
+
+  struct addrinfo hints = {0}, *res = NULL;
+  hints.ai_family   = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  int rc = getaddrinfo(host, NULL, &hints, &res);
+  if (rc != 0 || !res) {
+    log_msg("net: cannot look up %s: %s", host, rc ? gai_strerror(rc) : "no address");
+    if (res) freeaddrinfo(res);
+    return false;
+  }
+  const struct sockaddr_in *sa = (const struct sockaddr_in *)res->ai_addr;
+  bool ok = inet_ntop(AF_INET, &sa->sin_addr, ip, (socklen_t)n) != NULL;
+  freeaddrinfo(res);
+  if (!ok) return false;
+
+  pthread_mutex_lock(&g_dns_lock);
+  DnsEntry *slot = &g_dns[0];
+  for (int i = 0; i < 16; i++)
+    if (g_dns[i].when < slot->when) slot = &g_dns[i];
+  snprintf(slot->host, sizeof slot->host, "%s", host);
+  snprintf(slot->ip, sizeof slot->ip, "%s", ip);
+  slot->when = now;
+  pthread_mutex_unlock(&g_dns_lock);
+  return true;
+}
+
+/* Builds the "host:port:address" entry curl wants for `url`. */
+static struct curl_slist *resolve_for(const char *url) {
+  struct curl_slist *list = NULL;
+  CURLU             *u    = curl_url();
+  char              *host = NULL, *port = NULL;
+  if (u && curl_url_set(u, CURLUPART_URL, url, 0) == CURLUE_OK &&
+      curl_url_get(u, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+      curl_url_get(u, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK) {
+    char ip[48], entry[256];
+    struct in_addr literal;
+    if (inet_pton(AF_INET, host, &literal) != 1 && lookup(host, ip, sizeof ip)) {
+      snprintf(entry, sizeof entry, "%s:%s:%s", host, port, ip);
+      list = curl_slist_append(NULL, entry);
+    }
+  }
+  curl_free(host);
+  curl_free(port);
+  curl_url_cleanup(u);
+  return list;
+}
+
+/* ---------------------------------------------------------------- requests */
+
+typedef size_t (*BodyFn)(const char *data, size_t len, void *user);
+
+typedef struct {
+  const char    *what, *bearer, *post;
+  BodyFn         body;
+  void          *user;
+  long           timeout;
+  volatile bool *cancel;
+} Request;
+
+typedef struct {
+  CURL          *c;
+  const Request *r;
+} Hop;
+
+static size_t on_body(char *p, size_t size, size_t n, void *user) {
+  Hop *h    = user;
+  long code = 0;
+  curl_easy_getinfo(h->c, CURLINFO_RESPONSE_CODE, &code);
+  if (code >= 300 && code < 400) return size * n; /* a redirect's own page is not the answer */
+  return h->r->body(p, size * n, h->r->user);
+}
+
+static int on_progress(void *user, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+  (void)dt, (void)dn, (void)ut, (void)un;
+  const Request *r = user;
+  return r->cancel && *r->cancel;
+}
+
+/* Runs the request, following redirects. Returns the HTTP status, or -1 when
+   the request never completed. */
+static long request(const char *first_url, const Request *r) {
+  char url[2048];
+  snprintf(url, sizeof url, "%s", first_url);
+
+  for (int hop = 0; hop < MAX_HOPS; hop++) {
+    CURL *c = curl_easy_init();
+    if (!c) return -1;
+    char               detail[CURL_ERROR_SIZE] = "";
+    Hop                h       = {c, r};
+    struct curl_slist *resolve = resolve_for(url), *hdrs = NULL;
+
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CAINFO, g_ca_path);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, APP_NAME "/" APP_VERSION);
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https,http");
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, detail);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_body);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &h);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, on_progress);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)r);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    if (r->timeout) curl_easy_setopt(c, CURLOPT_TIMEOUT, r->timeout);
+    if (resolve) curl_easy_setopt(c, CURLOPT_RESOLVE, resolve);
+    /* the sign-in token and the form are for the first host only */
+    if (hop == 0 && r->bearer && *r->bearer) {
+      char line[2300];
+      snprintf(line, sizeof line, "Authorization: Bearer %s", r->bearer);
+      hdrs = curl_slist_append(hdrs, line);
+      curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    }
+    if (hop == 0 && r->post) curl_easy_setopt(c, CURLOPT_POSTFIELDS, r->post);
+
+    long     code = -1;
+    char    *next = NULL;
+    bool     more = false;
+    CURLcode rc   = curl_easy_perform(c);
+    if (rc == CURLE_OK) {
+      curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+      if (code >= 300 && code < 400 && curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &next) == CURLE_OK &&
+          next && strlen(next) < sizeof url) {
+        snprintf(url, sizeof url, "%s", next);
+        more = true;
+      }
+    } else if (rc != CURLE_ABORTED_BY_CALLBACK) {
+      log_msg("http: %s failed: %s (%d) %s", r->what, curl_easy_strerror(rc), (int)rc, detail);
+    }
+    curl_slist_free_all(hdrs);
+    curl_slist_free_all(resolve);
+    curl_easy_cleanup(c);
+    if (!more) return code;
+  }
+  log_msg("http: %s gave up after %d redirects", r->what, MAX_HOPS);
+  return -1;
+}
+
+static size_t to_buf(const char *p, size_t len, void *user) {
+  Buf  *b = user;
+  char *d = realloc(b->data, b->len + len + 1);
   if (!d) return 0;
   b->data = d;
-  memcpy(d + b->len, p, k);
-  b->len += k;
+  memcpy(d + b->len, p, len);
+  b->len += len;
   d[b->len] = 0;
-  return k;
-}
-
-static CURL *make(const char *url, const char *bearer, struct curl_slist **hdrs) {
-  CURL *c = curl_easy_init();
-  if (!c) return NULL;
-  curl_easy_setopt(c, CURLOPT_URL, url);
-  curl_easy_setopt(c, CURLOPT_CAINFO, g_ca_path);
-  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
-  curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-  curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-  curl_easy_setopt(c, CURLOPT_USERAGENT, APP_NAME "/" APP_VERSION);
-  char *detail = calloc(1, CURL_ERROR_SIZE); /* curl's own words when a request fails */
-  curl_easy_setopt(c, CURLOPT_ERRORBUFFER, detail);
-  curl_easy_setopt(c, CURLOPT_PRIVATE, detail);
-  *hdrs = NULL;
-  if (bearer && *bearer) {
-    char h[2300];
-    snprintf(h, sizeof h, "Authorization: Bearer %s", bearer);
-    *hdrs = curl_slist_append(*hdrs, h);
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, *hdrs);
-  }
-  return c;
-}
-
-/* Returns the HTTP status, or -1 when the request never completed. */
-static long finish(CURL *c, struct curl_slist *hdrs, const char *what) {
-  long     code   = -1;
-  char    *detail = NULL;
-  CURLcode rc     = curl_easy_perform(c);
-  curl_easy_getinfo(c, CURLINFO_PRIVATE, &detail);
-  if (rc == CURLE_OK)
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-  else if (rc != CURLE_ABORTED_BY_CALLBACK)
-    log_msg("http: %s failed: %s (%d) %s", what, curl_easy_strerror(rc), (int)rc,
-            detail && *detail ? detail : "");
-  free(detail);
-  curl_slist_free_all(hdrs);
-  curl_easy_cleanup(c);
-  return code;
+  return len;
 }
 
 long http_get(const char *url, const char *bearer, Buf *out) {
-  struct curl_slist *hdrs;
-  CURL              *c = make(url, bearer, &hdrs);
-  if (!c) return -1;
   out->data = NULL;
   out->len  = 0;
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_buf);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 120L);
-  return finish(c, hdrs, "GET");
+  Request r = {.what = "GET", .bearer = bearer, .body = to_buf, .user = out, .timeout = 120};
+  return request(url, &r);
 }
 
 long http_post_form(const char *url, const char *body, Buf *out) {
-  struct curl_slist *hdrs;
-  CURL              *c = make(url, NULL, &hdrs);
-  if (!c) return -1;
   out->data = NULL;
   out->len  = 0;
-  curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_buf);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
-  return finish(c, hdrs, "POST");
+  Request r = {.what = "POST", .post = body, .body = to_buf, .user = out, .timeout = 60};
+  return request(url, &r);
 }
 
 typedef struct {
   FILE             *f;
   volatile int64_t *progress;
-  volatile bool    *cancel;
 } Download;
 
-static size_t write_dl(char *p, size_t size, size_t n, void *user) {
+static size_t to_file(const char *p, size_t len, void *user) {
   Download *d = user;
-  size_t    k = fwrite(p, 1, size * n, d->f);
+  size_t    k = fwrite(p, 1, len, d->f);
   if (d->progress) *d->progress += (int64_t)k;
   return k;
 }
 
-static int xfer_cb(void *user, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
-  (void)dt, (void)dn, (void)ut, (void)un;
-  Download *d = user;
-  return d->cancel && *d->cancel;
-}
-
 long http_download(const char *url, const char *bearer, const char *path,
                    volatile int64_t *progress, volatile bool *cancel) {
-  Download d = {fopen(path, "wb"), progress, cancel};
+  Download d = {fopen(path, "wb"), progress};
   if (!d.f) {
     log_msg("http: cannot create %s", path);
     return -1;
   }
-  struct curl_slist *hdrs;
-  CURL              *c = make(url, bearer, &hdrs);
-  if (!c) {
-    fclose(d.f);
-    return -1;
-  }
   int64_t start = progress ? *progress : 0;
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_dl);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
-  curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer_cb);
-  curl_easy_setopt(c, CURLOPT_XFERINFODATA, &d);
-  curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-  long code = finish(c, hdrs, "download");
+  Request r = {.what = "download", .bearer = bearer, .body = to_file, .user = &d, .cancel = cancel};
+  long    code = request(url, &r);
   if (fclose(d.f) != 0) code = -1;
   if (code != 200) {
     remove(path);
