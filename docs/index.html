@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>DriveTunes sign-in</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #111; color: #eee;
+         text-align: center; padding: 3em 1em; }
+  p { color: #aab; }
+</style>
+</head>
+<body>
+<h1 id="title">Finishing sign-in…</h1>
+<p id="text">Sending you back to your PS5.</p>
+<script>
+/*
+ * Google redirects here after the consent screen, because it will not
+ * redirect to an address on a home network. This page forwards the one-time
+ * code to the DriveTunes app that started the sign-in. The "state" value is
+ * "<ip>:<port>:<nonce>" and only private network addresses are accepted, so
+ * the code can never be forwarded to a host on the internet. Nothing is
+ * stored or sent anywhere else.
+ */
+(function () {
+  function fail(title, text) {
+    document.getElementById('title').textContent = title;
+    document.getElementById('text').textContent = text;
+  }
+
+  var q = new URLSearchParams(location.search);
+  if (q.get('error')) {
+    return fail('Sign-in cancelled', 'Scan the code on your TV to try again.');
+  }
+
+  var code = q.get('code');
+  var m = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5}):([0-9a-f]{8,64})$/.exec(q.get('state') || '');
+  if (!code || !m) {
+    return fail('Nothing to do here', 'Open DriveTunes on your PS5 and scan the code it shows.');
+  }
+
+  var ip = m[1].split('.').map(Number);
+  var isPrivate = ip.every(function (n) { return n <= 255; }) &&
+      (ip[0] === 10 || ip[0] === 127 ||
+       (ip[0] === 192 && ip[1] === 168) ||
+       (ip[0] === 172 && ip[1] >= 16 && ip[1] <= 31));
+  var port = Number(m[2]);
+  if (!isPrivate || port < 1 || port > 65535) {
+    return fail('Sign-in link not valid', 'Scan the code on your TV to try again.');
+  }
+
+  location.replace('http://' + m[1] + ':' + port + '/cb?code=' +
+                   encodeURIComponent(code) + '&nonce=' + m[3]);
+})();
+</script>
+</body>
+</html>

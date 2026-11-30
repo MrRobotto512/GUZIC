@@ -1,0 +1,123 @@
+#include "app.h"
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+
+#include <SDL.h>
+
+#include "cJSON.h"
+
+Config g_cfg;
+
+static FILE      *g_log;
+static SDL_mutex *g_log_lock;
+
+void make_dir(const char *path) {
+  mkdir(path, 0777);
+}
+
+void data_path(char *out, size_t n, const char *name) {
+  snprintf(out, n, "%s/%s", g_cfg.data_dir, name);
+}
+
+void log_open(void) {
+  char path[600];
+  g_log_lock = SDL_CreateMutex();
+  data_path(path, sizeof path, "log.txt");
+  g_log = fopen(path, "w");
+}
+
+void log_msg(const char *fmt, ...) {
+  char    line[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+
+  if (g_log_lock) SDL_LockMutex(g_log_lock);
+  fprintf(stderr, "%s\n", line);
+  if (g_log) {
+    fprintf(g_log, "%s\n", line);
+    fflush(g_log);
+  }
+  if (g_log_lock) SDL_UnlockMutex(g_log_lock);
+}
+
+char *read_file(const char *path, size_t *len) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n < 0) {
+    fclose(f);
+    return NULL;
+  }
+  char *buf = malloc((size_t)n + 1);
+  if (buf) {
+    n = (long)fread(buf, 1, (size_t)n, f);
+    buf[n] = 0;
+    if (len) *len = (size_t)n;
+  }
+  fclose(f);
+  return buf;
+}
+
+bool write_file(const char *path, const char *data) {
+  char tmp[700];
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return false;
+  size_t n  = strlen(data);
+  bool   ok = fwrite(data, 1, n, f) == n;
+  ok = fclose(f) == 0 && ok;
+  if (ok) ok = rename(tmp, path) == 0;
+  if (!ok) remove(tmp);
+  return ok;
+}
+
+const char *file_ext(const char *name) {
+  const char *dot = strrchr(name, '.');
+  if (!dot) return "";
+  if (!strcasecmp(dot, ".mp3")) return "mp3";
+  if (!strcasecmp(dot, ".flac")) return "flac";
+  return "";
+}
+
+static void copy_str(const cJSON *root, const char *key, char *out, size_t n) {
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+  if (cJSON_IsString(v) && v->valuestring)
+    snprintf(out, n, "%s", v->valuestring);
+}
+
+bool config_load(const char *path) {
+  g_cfg.port = 8765;
+
+  char *text = read_file(path, NULL);
+  if (!text) return false;
+  cJSON *root = cJSON_Parse(text);
+  free(text);
+  if (!root) return false;
+
+  copy_str(root, "client_id", g_cfg.client_id, sizeof g_cfg.client_id);
+  copy_str(root, "client_secret", g_cfg.client_secret, sizeof g_cfg.client_secret);
+  copy_str(root, "redirect_uri", g_cfg.redirect_uri, sizeof g_cfg.redirect_uri);
+  copy_str(root, "root_folder", g_cfg.root_folder, sizeof g_cfg.root_folder);
+  copy_str(root, "host", g_cfg.host, sizeof g_cfg.host);
+  const cJSON *port = cJSON_GetObjectItemCaseSensitive(root, "port");
+  if (cJSON_IsNumber(port) && port->valueint > 0) g_cfg.port = port->valueint;
+  cJSON_Delete(root);
+
+  /* Trim slashes around the root folder so prefix matching is simple. */
+  char *r = g_cfg.root_folder;
+  while (*r == '/') memmove(r, r + 1, strlen(r));
+  size_t n = strlen(r);
+  while (n && r[n - 1] == '/') r[--n] = 0;
+
+  return g_cfg.client_id[0] && g_cfg.client_secret[0] && g_cfg.redirect_uri[0];
+}
