@@ -52,6 +52,11 @@ static const Theme *T(void) {
 
 enum { LIGHT, REGULAR, SEMI };
 
+/* On a screen with more dots than the 1920 x 1080 the app is laid out in
+   (a tablet), letters are made at the screen's size and drawn smaller, so
+   they stay sharp. 1 everywhere else. */
+static float g_ts = 1;
+
 static TTF_Font *font(int weight, int size) {
   static struct {
     int       weight, size;
@@ -66,7 +71,7 @@ static TTF_Font *font(int weight, int size) {
       snprintf(path, sizeof path, "%s/%s", g_cfg.assets_dir, files[weight]);
       cache[i].weight = weight;
       cache[i].size   = size;
-      cache[i].f      = TTF_OpenFont(path, size);
+      cache[i].f      = TTF_OpenFont(path, (int)((float)size * g_ts + 0.5f));
       if (!cache[i].f) log_msg("font: cannot load %s: %s", path, TTF_GetError());
       return cache[i].f;
     }
@@ -132,8 +137,9 @@ static int text_a(TTF_Font *f, SDL_Color col, int x, int y, int max_w, const cha
   }
   e->used = g_frame;
   if (!e->tex) return 0;
-  int      w   = max_w > 0 && e->w > max_w ? max_w : e->w;
-  SDL_Rect src = {0, 0, w, e->h}, dst = {x, y, w, e->h};
+  int      lw  = (int)((float)e->w / g_ts + 0.5f), lh = (int)((float)e->h / g_ts + 0.5f);
+  int      w   = max_w > 0 && lw > max_w ? max_w : lw;
+  SDL_Rect src = {0, 0, w == lw ? e->w : (int)((float)w * g_ts), e->h}, dst = {x, y, w, lh};
   SDL_SetTextureAlphaMod(e->tex, alpha);
   SDL_RenderCopy(g_ren, e->tex, &src, &dst);
   return w;
@@ -146,7 +152,7 @@ static int text(TTF_Font *f, SDL_Color col, int x, int y, int max_w, const char 
 static int text_width(TTF_Font *f, const char *s) {
   int w = 0;
   if (f && s) TTF_SizeUTF8(f, s, &w, NULL);
-  return w;
+  return (int)ceilf((float)w / g_ts);
 }
 
 static void text_center(TTF_Font *f, SDL_Color col, int y, const char *s) {
@@ -172,7 +178,7 @@ typedef enum {
 static bool g_touch; /* show the controls a finger needs, and take notes for them */
 
 enum { HIT_PIVOT = 1, HIT_ACT, HIT_ARTIST, HIT_ALBUM, HIT_SONG, HIT_KEY, HIT_FOUND, HIT_PICK, HIT_SET, HIT_VOL,
-       HIT_FULL, HIT_LIST, HIT_EQ }; /* the last two are dragged, the rest tapped */
+       HIT_SHUFFLE, HIT_FULL, HIT_LIST, HIT_EQ }; /* the last two are dragged, the rest tapped */
 enum { LIST_ARTIST, LIST_ALBUM, LIST_SONG, LIST_FOUND, LIST_PICK };
 
 typedef struct {
@@ -751,14 +757,15 @@ static void draw_playbar(const char *hints) {
     fmt_time(dur, sizeof dur, pi.dur);
     snprintf(times, sizeof times, "%s%s / %s", pi.paused ? "paused   " : "", pos, dur);
     snprintf(sub, sizeof sub, "%s  \xC2\xB7  %s", pi.artist, pi.album);
-    text(font(SEMI, 32), T()->text, MARGIN + 136, BAR_TOP + 26, g_touch ? 880 : 1100, pi.title);
-    text(font(REGULAR, 24), T()->dim, MARGIN + 136, BAR_TOP + 76, g_touch ? 880 : 1100, sub);
+    text(font(SEMI, 32), T()->text, MARGIN + 136, BAR_TOP + 26, g_touch ? 690 : 1100, pi.title);
+    text(font(REGULAR, 24), T()->dim, MARGIN + 136, BAR_TOP + 76, g_touch ? 690 : 1100, sub);
     text_right(font(LIGHT, 32), T()->text, W - MARGIN, BAR_TOP + 26, times);
   } else {
     text(font(LIGHT, 32), T()->dim, MARGIN, BAR_TOP + 40, 0, "nothing playing");
   }
   if (g_touch) { /* the song opens now playing; buttons instead of the reminder of which button does what */
-    hit(0, BAR_TOP, 1120, H - BAR_TOP, HIT_PIVOT, PIVOT_PLAYING);
+    hit(0, BAR_TOP, 920, H - BAR_TOP, HIT_PIVOT, PIVOT_PLAYING);
+    if (g_order_count > 0) tbutton(940, BAR_TOP + 44, 190, 84, "shuffle all", HIT_SHUFFLE, 0);
     if (pi.active) transport(1150, BAR_TOP + 44, !pi.paused);
   } else {
     text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116, hints);
@@ -2466,6 +2473,10 @@ static void touch_tap(int kind, int arg) {
     g_eq_open = false;
     break;
   case HIT_ACT: do_action((Action)arg); break;
+  case HIT_SHUFFLE:
+    play_tracks(g_order, g_order_count, 0, true);
+    if (g_order_count > 0) toast("Shuffling all your songs.");
+    break;
   case HIT_ARTIST:
     if (arg > g_artist_count) break;
     if (g_col == 0 && g_artist_sel == arg) { /* pressed again: play it */
@@ -2686,6 +2697,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
   g_ren = gx_init(APP_NAME, W, H, windowed, selftest != NULL);
+  if (g_ren && gx_scale() > 1.05f) g_ts = gx_scale() < 3 ? gx_scale() : 3;
   if (!g_ren) return 1;
 #ifdef __ANDROID__
   if (!android_prepare()) log_msg("android: the app's files could not be unpacked");

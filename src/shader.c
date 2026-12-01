@@ -1984,6 +1984,11 @@ static void gl_lvalue(Out *o, const Node *x) { /* x: an N_ASSIGN */
   }
 }
 
+/* One of the built-in numbers, by its place in ShaderEnv. */
+static void gl_env(Out *o, int slot) {
+  sp(o, "E[%d].%c", slot / 4, "xyzw"[slot % 4]);
+}
+
 static void gl_expr(Out *o, const Node *x) {
   int n = x->ty.n;
   switch (x->op) {
@@ -2002,13 +2007,13 @@ static void gl_expr(Out *o, const Node *x) {
     if (x->ty.rows) { /* E holds it row by row; GLSL builds column by column */
       sp(o, "%s(", gl_type(x->ty));
       for (int c = 0; c < x->ty.cols; c++)
-        for (int r = 0; r < x->ty.rows; r++) sp(o, "%sE[%d]", c || r ? ", " : "", x->slot + r * x->ty.cols + c);
+        for (int r = 0; r < x->ty.rows; r++) sp(o, "%s", c || r ? ", " : ""), gl_env(o, x->slot + r * x->ty.cols + c);
       sp(o, ")");
     } else if (n == 1) {
-      sp(o, "E[%d]", x->slot);
+      gl_env(o, x->slot);
     } else {
       sp(o, "%s(", gl_type(x->ty));
-      for (int k = 0; k < n; k++) sp(o, "%sE[%d]", k ? ", " : "", x->slot + k);
+      for (int k = 0; k < n; k++) sp(o, "%s", k ? ", " : ""), gl_env(o, x->slot + k);
       sp(o, ")");
     }
     break;
@@ -2225,8 +2230,12 @@ char *shader_glsl(const Shader *s, int tex[24], int *ntex) {
   gl_block(&body, s->body ? s->body->a : NULL, NULL);
   sp(&body, "o = vec4(v6, 1.0);\n}\n");
 
-  sp(&head, GLSL_HEAD "uniform float E[%d];\nuniform vec4 TS[16];\nuniform vec2 asp;\n"
-            "in vec2 uv_in;\nin vec2 uvo_in;\nout vec4 o;\n", (int)(offsetof(ShaderEnv, main) / sizeof(float)));
+  /* The built-in values go four to a vec4: OpenGL ES promises room for only
+     224 such values in a shader, and counts a lone number as a whole one.
+     The spectrum has its own array, declared only by the shaders that read it. */
+  bool fft = body.s && strstr(body.s, "fftv(");
+  sp(&head, GLSL_HEAD "uniform vec4 E[%d];\nuniform vec4 TS[16];\nuniform vec2 asp;\n"
+            "in vec2 uv_in;\nin vec2 uvo_in;\nout vec4 o;\n", (int)(offsetof(ShaderEnv, fft) / sizeof(float) + 3) / 4);
   for (int i = 0; i < body.ntex; i++) {
     int kind = body.tex[i] & 0xFF;
     sp(&head, "uniform %s S%d;\n", kind == TEX_VOL_LQ || kind == TEX_VOL_HQ ? "sampler3D" : "sampler2D", i);
@@ -2234,9 +2243,10 @@ char *shader_glsl(const Shader *s, int tex[24], int *ntex) {
   sp(&head, "float fmodh(float a, float b) { return a - b * trunc(a / b); }\n"
             "vec2 fmodh(vec2 a, vec2 b) { return a - b * trunc(a / b); }\n"
             "vec3 fmodh(vec3 a, vec3 b) { return a - b * trunc(a / b); }\n"
-            "vec4 fmodh(vec4 a, vec4 b) { return a - b * trunc(a / b); }\n"
-            "float fftv(float p) { p = clamp(p, 0.0, 1.0) * 510.99; int i = int(p); return mix(E[%d + i], E[%d + i + 1], p - float(i)); }\n",
-     (int)(offsetof(ShaderEnv, fft) / sizeof(float)), (int)(offsetof(ShaderEnv, fft) / sizeof(float)));
+            "vec4 fmodh(vec4 a, vec4 b) { return a - b * trunc(a / b); }\n");
+  if (fft)
+    sp(&head, "uniform vec4 F[128];\nfloat ffte(int i) { return F[i >> 2][i & 3]; }\n"
+              "float fftv(float p) { p = clamp(p, 0.0, 1.0) * 510.99; int i = int(p); return mix(ffte(i), ffte(i + 1), p - float(i)); }\n");
   for (int i = 0; i < s->nvars; i++) {
     Ty t = s->vars[i].ty;
     sp(&head, "%s v%d = %s(0.0);\n", gl_type(t), s->vars[i].slot, gl_type(t));

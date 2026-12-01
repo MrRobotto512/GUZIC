@@ -35,7 +35,8 @@ turns app folders into tiles.
 The Android version plays the MP3 and FLAC files on the tablet. Everything
 is pressed where it is: the section names along the top, artists, albums and
 songs (press a selected artist or album again to play it), the buttons in the
-bar at the bottom, and the row of buttons along the top of now playing.
+bar at the bottom ("shuffle all" plays every song in a random order), and
+the row of buttons along the top of now playing.
 Lists are dragged. Touching the visualizer makes it fill the screen; touching
 it again brings the buttons back, and once more returns to the framed view.
 

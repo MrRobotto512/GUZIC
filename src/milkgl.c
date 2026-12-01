@@ -21,7 +21,7 @@
 typedef struct {
   GLuint prog;
   int    tex[24], ntex;
-  GLint  u_e, u_ts, u_asp, u_s[24];
+  GLint  u_e, u_f, u_ts, u_asp, u_s[24];
   bool   custom; /* from a preset, rather than one of the plain ones below */
 } Pass;
 
@@ -105,7 +105,7 @@ static void make_tex(GLuint *tex, GLuint *fbo, int w, int h) {
 }
 
 static void locate(Pass *p) {
-  p->u_e = glGetUniformLocation(p->prog, "E"), p->u_ts = glGetUniformLocation(p->prog, "TS");
+  p->u_e = glGetUniformLocation(p->prog, "E"), p->u_f = glGetUniformLocation(p->prog, "F"), p->u_ts = glGetUniformLocation(p->prog, "TS");
   p->u_asp = glGetUniformLocation(p->prog, "asp");
   for (int i = 0; i < 24; i++) {
     char name[8];
@@ -258,7 +258,8 @@ static GLuint noise_tex(int kind) {
 static void use_pass(const Pass *p, GLuint main_tex, const ShaderEnv *env) {
   glUseProgram(p->prog);
   if (p->custom) {
-    if (p->u_e >= 0) glUniform1fv(p->u_e, (GLsizei)(offsetof(ShaderEnv, main) / sizeof(float)), (const float *)env);
+    if (p->u_e >= 0) glUniform4fv(p->u_e, (GLsizei)(offsetof(ShaderEnv, fft) / sizeof(float) + 3) / 4, (const float *)env);
+    if (p->u_f >= 0) glUniform4fv(p->u_f, 128, env->fft);
     if (p->u_asp >= 0) glUniform2f(p->u_asp, env->aspect[0], env->aspect[1]);
     if (p->u_ts >= 0) {
       float ts[16][4];

@@ -154,6 +154,10 @@ static void fit(void) {
   r->vx = (r->screen_w - r->vw) / 2, r->vy = (r->screen_h - r->vh) / 2;
 }
 
+float gx_scale(void) {
+  return g_r.h > 0 ? (float)g_r.vh / (float)g_r.h : 1.0f;
+}
+
 void gx_point(int wx, int wy, int *x, int *y) {
 #ifdef DT_APP
   *x = wx, *y = wy;
