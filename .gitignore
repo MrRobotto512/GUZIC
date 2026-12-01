@@ -2,3 +2,10 @@ config.json
 data/
 build*/
 *.zip
+android/deps/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+*.apk

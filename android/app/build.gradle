@@ -1,0 +1,77 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The version is the one in src/app.h, so there is one place to change it.
+def appVersion = (file("$rootDir/../src/app.h").text =~ /APP_VERSION "(\d+)\.(\d+)\.(\d+)"/)[0]
+def deps = file("$rootDir/deps")
+
+android {
+    namespace 'io.github.mrrobotto512.guzic'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'io.github.mrrobotto512.guzic'
+        minSdk 24
+        targetSdk 35
+        versionCode appVersion[1].toInteger() * 10000 + appVersion[2].toInteger() * 100 + appVersion[3].toInteger()
+        versionName "${appVersion[1]}.${appVersion[2]}.${appVersion[3]}"
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_static'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Signed with the debug key so the APK installs as it is. An app
+            // for a shop would be signed with a key of its own.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'jni/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    sourceSets {
+        main {
+            // SDL's own Java half, straight from its source
+            java.srcDirs += "$deps/SDL2/android-project/app/src/main/java"
+            assets.srcDirs += "$buildDir/packed"
+        }
+    }
+
+    androidResources {
+        noCompress 'zip'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+// Fonts, presets and textures go into the APK as one zip, which the app
+// unpacks into its own storage the first time it starts: the C code reads
+// them as ordinary files.
+def packAssets = tasks.register('packAssets', Zip) {
+    from "$rootDir/../assets"
+    archiveFileName = 'guzic-assets.zip'
+    destinationDirectory = layout.buildDirectory.dir('packed')
+}
+tasks.named('preBuild') { dependsOn packAssets }

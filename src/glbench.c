@@ -11,14 +11,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *VS = "#version 330 core\n"
+static const char *VS = GLSL_HEAD ""
                         "layout(location=0) in vec2 pos;\nlayout(location=1) in vec2 uv;\nout vec2 v;\n"
                         "void main() { v = uv; gl_Position = vec4(pos, 0.0, 1.0); }\n";
-static const char *FS_PLAIN = "#version 330 core\nin vec2 v;\nout vec4 o;\nuniform float t;\n"
+static const char *FS_PLAIN = GLSL_HEAD "in vec2 v;\nout vec4 o;\nuniform float t;\n"
                               "void main() { o = vec4(v, 0.5 + 0.5 * sin(t), 1.0); }\n";
-static const char *FS_TEX = "#version 330 core\nin vec2 v;\nout vec4 o;\nuniform sampler2D s;\nuniform float t;\n"
+static const char *FS_TEX = GLSL_HEAD "in vec2 v;\nout vec4 o;\nuniform sampler2D s;\nuniform float t;\n"
                             "void main() { o = vec4(texture(s, v + 0.001 * sin(t)).rgb * 0.98, 1.0); }\n";
-static const char *FS_BIG = "#version 330 core\nin vec2 v;\nout vec4 o;\nuniform sampler2D s;\nuniform float E[880];\n"
+static const char *FS_BIG = GLSL_HEAD "in vec2 v;\nout vec4 o;\nuniform sampler2D s;\nuniform float E[880];\n"
                             "void main() { o = vec4(texture(s, v).rgb * E[3] + E[700], 1.0); }\n";
 
 static double now_ms(void) {

@@ -29,6 +29,9 @@ void        gx_restore(void);
    afterwards. */
 bool        gx_begin_custom(const SDL_Rect *where);
 int         gx_stats(void); /* drawing commands sent since the last call */
+/* A place in the window, as a mouse or a finger reports it, as a place in
+   the drawing area. */
+void        gx_point(int wx, int wy, int *x, int *y);
 /* Builds a shader program; 0 and a message on failure. */
 unsigned    gx_compile(const char *vs, const char *fs, char *err, size_t errn);
 unsigned    gx_texture_id(GxTexture *t);      /* the OpenGL texture behind one */

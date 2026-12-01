@@ -113,7 +113,21 @@ static int cmp_folder(const void *a, const void *b) {
 static void load_local(void) {
   int cap = 0;
   if (g_depth <= 1) {
-#ifdef __linux__
+#if defined(__ANDROID__)
+    /* The tablet's own storage, then any memory cards beside it. */
+    static const char *const roots[] = {"/storage/emulated/0"};
+    DIR *cards = opendir("/storage");
+    for (struct dirent *e; cards && (e = readdir(cards));) {
+      char path[300];
+      if (e->d_name[0] == '.' || !strcmp(e->d_name, "emulated") || !strcmp(e->d_name, "self")) continue;
+      snprintf(path, sizeof path, "/storage/%s", e->d_name);
+      DIR *d = opendir(path);
+      if (!d) continue;
+      closedir(d);
+      add_entry(&cap, path, path);
+    }
+    if (cards) closedir(cards);
+#elif defined(__linux__)
     static const char *const roots[] = {"/home", "/mnt", "/media", "/"};
 #else
     /* A PS5 app cannot list "/", so offer the places music can live. */

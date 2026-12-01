@@ -19,13 +19,13 @@
 
 #include "stb_image.h"
 
-static const char *VS = "#version 330 core\n"
+static const char *VS = GLSL_HEAD ""
                         "layout(location=0) in vec2 pos;\n"
                         "out vec2 uv;\nuniform float flip;\n"
                         "void main() { uv = pos * 0.5 + 0.5; if (flip > 0.5) uv.y = 1.0 - uv.y; gl_Position = vec4(pos, 0.0, 1.0); }\n";
 
 #define HEAD                                                                                     \
-  "#version 330 core\n"                                                                          \
+  GLSL_HEAD ""                                                                          \
   "in vec2 uv;\nout vec4 o;\n"                                                                   \
   "uniform float time, bass, mid, treb, beat;\nuniform vec2 res;\nuniform vec3 ca, cb;\n"        \
   "uniform sampler2D tex;\nuniform int has_tex;\n"                                               \

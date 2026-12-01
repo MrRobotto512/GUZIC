@@ -19,6 +19,7 @@
 #include "app.h"
 #include "glx.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,6 +38,7 @@ struct GxTexture {
 struct GxRenderer {
   int           w, h; /* the app's drawing area */
   int           screen_w, screen_h;
+  int           vx, vy, vw, vh; /* where on the screen the drawing area sits, keeping its shape */
   GxTexture    *target; /* NULL: the screen */
   GLuint        prog, vao, vbo;
   GLint         u_size, u_flip, u_textured;
@@ -73,7 +75,7 @@ static struct {
   SDL_Rect      clip_rect;
 } g_b;
 
-static const char *VS = "#version 330 core\n"
+static const char *VS = GLSL_HEAD ""
                         "layout(location=0) in vec2 pos;\n"
                         "layout(location=1) in vec2 uv;\n"
                         "layout(location=2) in vec4 col;\n"
@@ -81,7 +83,7 @@ static const char *VS = "#version 330 core\n"
                         "uniform float flip;\n"
                         "out vec2 v;\nout vec4 c;\n"
                         "void main() { v = uv; c = col; vec2 p = pos / size * 2.0 - 1.0; gl_Position = vec4(p.x, p.y * flip, 0.0, 1.0); }\n";
-static const char *FS = "#version 330 core\n"
+static const char *FS = GLSL_HEAD ""
                         "in vec2 v;\nin vec4 c;\n"
                         "out vec4 o;\n"
                         "uniform sampler2D tex;\n"
@@ -120,7 +122,7 @@ unsigned gx_compile(const char *vs, const char *fs, char *err, size_t errn) {
 static void make_storage(GxTexture *t, int w, int h) {
   glGenTextures(1, &t->id);
   glBindTexture(GL_TEXTURE_2D, t->id);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -138,9 +140,32 @@ static bool make_target(GxTexture *t) {
 
 /* A rectangle of the drawing area, as OpenGL counts it on the screen. */
 static void screen_rect(const SDL_Rect *r, int out[4]) {
-  float sx = (float)g_r.screen_w / (float)g_r.w, sy = (float)g_r.screen_h / (float)g_r.h;
-  out[0] = (int)((float)r->x * sx), out[2] = (int)((float)r->w * sx), out[3] = (int)((float)r->h * sy);
-  out[1] = g_r.screen_h - (int)((float)(r->y + r->h) * sy);
+  float sx = (float)g_r.vw / (float)g_r.w, sy = (float)g_r.vh / (float)g_r.h;
+  out[0] = g_r.vx + (int)((float)r->x * sx), out[2] = (int)((float)r->w * sx), out[3] = (int)((float)r->h * sy);
+  out[1] = g_r.vy + g_r.vh - (int)((float)(r->y + r->h) * sy);
+}
+
+/* A screen of another shape shows the drawing area as large as fits, in the
+   middle, with black beside it. */
+static void fit(void) {
+  GxRenderer *r = &g_r;
+  float       s = fminf((float)r->screen_w / (float)r->w, (float)r->screen_h / (float)r->h);
+  r->vw = (int)((float)r->w * s + 0.5f), r->vh = (int)((float)r->h * s + 0.5f);
+  r->vx = (r->screen_w - r->vw) / 2, r->vy = (r->screen_h - r->vh) / 2;
+}
+
+void gx_point(int wx, int wy, int *x, int *y) {
+#ifdef DT_APP
+  *x = wx, *y = wy;
+#else
+  int ww = 0, wh = 0;
+  SDL_GetWindowSize(g_r.win, &ww, &wh);
+  float px = ww > 0 ? (float)wx / (float)ww * (float)g_r.screen_w : 0;
+  float py = wh > 0 ? (float)wy / (float)wh * (float)g_r.screen_h : 0;
+  int   top = g_r.screen_h - g_r.vy - g_r.vh; /* vy counts from the bottom */
+  *x = g_r.vw > 0 ? (int)((px - (float)g_r.vx) * (float)g_r.w / (float)g_r.vw) : 0;
+  *y = g_r.vh > 0 ? (int)((py - (float)top) * (float)g_r.h / (float)g_r.vh) : 0;
+#endif
 }
 
 /* Aims OpenGL at a target with the app's program: what any 2D drawing needs. */
@@ -149,7 +174,7 @@ static void aim(GxTexture *t, bool clip, const SDL_Rect *clip_rect) {
   if (t)
     glViewport(0, 0, t->w, t->h);
   else
-    glViewport(0, 0, g_r.screen_w, g_r.screen_h);
+    glViewport(g_r.vx, g_r.vy, g_r.vw, g_r.vh);
   glUseProgram(g_r.prog);
   glUniform2f(g_r.u_size, (float)(t ? t->w : g_r.w), (float)(t ? t->h : g_r.h));
   glUniform1f(g_r.u_flip, t ? 1.0f : -1.0f);
@@ -275,12 +300,24 @@ GxRenderer *gx_init(const char *title, int w, int h, bool windowed, bool hidden)
   eglQuerySurface(r->display, r->surface, EGL_HEIGHT, &sh);
   r->screen_w = sw, r->screen_h = sh;
 #else
+#ifdef DT_GLES
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
+#ifdef __ANDROID__
+  const Uint32 whole = SDL_WINDOW_FULLSCREEN; /* the app has the whole screen, whatever its size */
+#else
+  const Uint32 whole = 0;
+#endif
   r->win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, windowed ? 1280 : w,
                             windowed ? 720 : h,
-                            SDL_WINDOW_OPENGL | (windowed ? SDL_WINDOW_RESIZABLE : 0) | (hidden ? SDL_WINDOW_HIDDEN : 0));
+                            SDL_WINDOW_OPENGL | whole | (windowed ? SDL_WINDOW_RESIZABLE : 0) |
+                                (hidden ? SDL_WINDOW_HIDDEN : 0));
   if (!r->win || !(r->ctx = SDL_GL_CreateContext(r->win))) {
     log_msg("gx: could not open an OpenGL window: %s", SDL_GetError());
     return NULL;
@@ -288,6 +325,7 @@ GxRenderer *gx_init(const char *title, int w, int h, bool windowed, bool hidden)
   SDL_GL_SetSwapInterval(hidden ? 0 : 1);
   SDL_GL_GetDrawableSize(r->win, &r->screen_w, &r->screen_h);
 #endif
+  fit();
   log_msg("gx: OpenGL %s on %s, screen %d x %d", (const char *)glGetString(GL_VERSION),
           (const char *)glGetString(GL_RENDERER), r->screen_w, r->screen_h);
 
@@ -337,6 +375,12 @@ void gx_present(GxRenderer *r) {
 #else
   SDL_GL_SwapWindow(r->win);
   SDL_GL_GetDrawableSize(r->win, &r->screen_w, &r->screen_h);
+  fit();
+  if (r->vw != r->screen_w || r->vh != r->screen_h) { /* keep what is beside the drawing area black */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
 #endif
 }
 
@@ -379,9 +423,22 @@ int gx_update_texture(GxTexture *t, const SDL_Rect *rect, const void *pixels, in
   if (!rect) rect = &all;
   if (g_n && g_b.tex == t->id) flush();
   glBindTexture(GL_TEXTURE_2D, t->id);
+#ifdef DT_GLES
+  /* OpenGL ES takes red first, the app's pixels have blue first */
+  uint8_t *tmp = malloc((size_t)rect->w * (size_t)rect->h * 4);
+  if (!tmp) return -1;
+  for (int y = 0; y < rect->h; y++) {
+    const uint8_t *in  = (const uint8_t *)pixels + (size_t)y * (size_t)pitch;
+    uint8_t       *out = tmp + (size_t)y * (size_t)rect->w * 4;
+    for (int x = 0; x < rect->w; x++, in += 4, out += 4) out[0] = in[2], out[1] = in[1], out[2] = in[0], out[3] = in[3];
+  }
+  glTexSubImage2D(GL_TEXTURE_2D, 0, rect->x, rect->y, rect->w, rect->h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+  free(tmp);
+#else
   glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
   glTexSubImage2D(GL_TEXTURE_2D, 0, rect->x, rect->y, rect->w, rect->h, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+#endif
   return 0;
 }
 
@@ -475,8 +532,18 @@ int gx_read_pixels(GxRenderer *r, const SDL_Rect *rect, Uint32 format, void *pix
   flush();
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glFinish();
+  uint8_t *px = pixels;
+#ifdef DT_GLES
+  uint8_t *all = malloc((size_t)r->w * (size_t)r->h * 4);
+  if (!all) return -1;
+  glReadPixels(0, 0, r->w, r->h, GL_RGBA, GL_UNSIGNED_BYTE, all);
+  for (size_t i = 0, n = (size_t)r->w * (size_t)r->h; i < n; i++)
+    px[i * 3] = all[i * 4 + 2], px[i * 3 + 1] = all[i * 4 + 1], px[i * 3 + 2] = all[i * 4];
+  free(all);
+#else
   glReadPixels(0, 0, r->w, r->h, GL_BGR, GL_UNSIGNED_BYTE, pixels);
-  uint8_t *row = malloc((size_t)pitch), *px = pixels;
+#endif
+  uint8_t *row = malloc((size_t)pitch);
   for (int y = 0; row && y < r->h / 2; y++) {
     uint8_t *a = px + (size_t)y * (size_t)pitch, *b = px + (size_t)(r->h - 1 - y) * (size_t)pitch;
     memcpy(row, a, (size_t)pitch), memcpy(a, b, (size_t)pitch), memcpy(b, row, (size_t)pitch);

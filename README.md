@@ -6,7 +6,8 @@ A music player for jailbroken PS5s. It plays the MP3 and FLAC files in a
 folder on the console or on a USB drive, with an interface in the style of the
 Zune desktop software, a search, lyrics and eleven visualizers. It draws with
 the console's graphics chip, through OpenGL. The same source also builds for
-Linux, which is where most development and testing happens.
+Linux, which is where most development and testing happens, and for Android
+tablets, where it is worked by touch.
 
 ![The collection: artists, albums and songs](docs/screens/collection.png)
 
@@ -28,6 +29,27 @@ turns app folders into tiles.
   unzip it, and copy the `PPSA84851` folder to `/data/homebrew/` on the
   console (over FTP, or from a USB drive with a file manager). The tile
   appears the next time the console is on its home screen.
+
+## Android
+
+The Android version plays the MP3 and FLAC files on the tablet. Everything
+is pressed where it is: the section names along the top, artists, albums and
+songs (press a selected artist or album again to play it), the buttons in the
+bar at the bottom, and the row of buttons along the top of now playing.
+Lists are dragged. Touching the visualizer makes it fill the screen; touching
+it again brings the buttons back, and once more returns to the framed view.
+
+To install it, copy the `.apk` to the tablet and open it there; Android asks
+you to allow installing from that source. The first start takes a few seconds
+while the presets are unpacked, then Android asks whether GuZic may read your
+music, and you pick the folder it is in (usually `Music`).
+
+What it leaves out, for now: online lyrics, the in-app update and Google
+Drive (it is built without the internet), cover pictures and `.lrc` files
+that sit beside the songs (Android only lets the app see the music files
+themselves; covers inside the files still show), and playing with the screen
+off or while another app is in front. The tablet's own volume buttons work as
+usual; the app's volume and equalizer are in settings.
 
 ## Getting started
 
@@ -220,6 +242,26 @@ display with OpenGL 3.3):
 
 The CMake build with `prospero-cmake` also produces a payload for websrv's
 Homebrew Launcher (`homebrew.js`).
+
+`-DGUZIC_GLES=ON` makes the Linux build draw with OpenGL ES 3.0, as the
+Android version does, and `GUZIC_TOUCH=1 ./build/guzic --windowed` shows the
+touch controls, worked with the mouse. Between them most of the Android
+version can be tried on a PC.
+
+Android (needs the Android SDK with platform 35, NDK 27.2.12479018 and CMake
+3.22.1, and a JDK 17). The sources of SDL2 and SDL2_ttf go in `android/deps`:
+
+    cd android && mkdir -p deps && cd deps
+    curl -L https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz | tar xz
+    curl -L https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.24.0/SDL2_ttf-2.24.0.tar.gz | tar xz
+    mv SDL2-2.32.10 SDL2 && mv SDL2_ttf-2.24.0 SDL2_ttf
+    cd .. && ./gradlew assembleRelease
+
+The APK is `android/app/build/outputs/apk/release/app-release.apk`, for 64-bit
+and 32-bit ARM and for x86-64 (the emulator). It is signed with the debug
+key, which is enough to install it by hand. On Windows, build from a folder
+with a short path. `android/local.properties` needs a line
+`sdk.dir=` with where the SDK is, unless `ANDROID_HOME` says so.
 
 ## Releasing an update
 

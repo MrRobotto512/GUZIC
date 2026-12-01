@@ -40,19 +40,19 @@ static struct {
   bool   ready;
 } G;
 
-static const char *PASS_VS = "#version 330 core\n"
+static const char *PASS_VS = GLSL_HEAD ""
                              "layout(location=0) in vec2 pos;\n"
                              "layout(location=1) in vec2 uv;\n"
                              "out vec2 uv_in;\nout vec2 uvo_in;\n"
                              "void main() { uv_in = uv; uvo_in = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n";
 
-static const char *PLAIN_WARP_FS = "#version 330 core\n"
+static const char *PLAIN_WARP_FS = GLSL_HEAD ""
                                    "in vec2 uv_in;\nout vec4 o;\nuniform sampler2D S0;\nuniform float decay;\n"
                                    "void main() { o = vec4(texture(S0, uv_in).rgb * decay, 1.0); }\n";
 
 /* MilkDrop's final step without a shader: the echo, gamma and colour switches. */
 static const char *PLAIN_COMP_FS =
-    "#version 330 core\n"
+    GLSL_HEAD ""
     "in vec2 uv_in;\nout vec4 o;\nuniform sampler2D S0;\n"
     "uniform float gamma, echo_alpha, echo_zoom;\nuniform int orient, brighten, darken, solarize, invert;\n"
     "void main() {\n"
@@ -71,7 +71,7 @@ static const char *PLAIN_COMP_FS =
     "  o = vec4(c, 1.0);\n"
     "}\n";
 
-static const char *BLUR_FS = "#version 330 core\n"
+static const char *BLUR_FS = GLSL_HEAD ""
                              "in vec2 uv_in;\nout vec4 o;\nuniform sampler2D S0;\nuniform vec2 step_;\n"
                              "void main() {\n"
                              "  vec3 c = texture(S0, uv_in).rgb * 0.266;\n"
@@ -81,11 +81,11 @@ static const char *BLUR_FS = "#version 330 core\n"
                              "  o = vec4(c, 1.0);\n"
                              "}\n";
 
-static const char *PRIM_VS = "#version 330 core\n"
+static const char *PRIM_VS = GLSL_HEAD ""
                              "layout(location=0) in vec2 pos;\nlayout(location=1) in vec2 uv;\nlayout(location=2) in vec4 col;\n"
                              "uniform vec2 size;\nout vec2 v;\nout vec4 c;\n"
                              "void main() { v = uv; c = col; gl_Position = vec4(pos / size * 2.0 - 1.0, 0.0, 1.0); }\n";
-static const char *PRIM_FS = "#version 330 core\n"
+static const char *PRIM_FS = GLSL_HEAD ""
                              "in vec2 v;\nin vec4 c;\nout vec4 o;\nuniform sampler2D S0;\nuniform int textured;\n"
                              "void main() { o = textured != 0 ? vec4(texture(S0, v).rgb * c.rgb, c.a) : c; }\n";
 

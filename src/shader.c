@@ -14,6 +14,7 @@
  * turned down when they are compiled.
  */
 #include "milk.h"
+#include "glsl.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -2224,7 +2225,7 @@ char *shader_glsl(const Shader *s, int tex[24], int *ntex) {
   gl_block(&body, s->body ? s->body->a : NULL, NULL);
   sp(&body, "o = vec4(v6, 1.0);\n}\n");
 
-  sp(&head, "#version 330 core\nuniform float E[%d];\nuniform vec4 TS[16];\nuniform vec2 asp;\n"
+  sp(&head, GLSL_HEAD "uniform float E[%d];\nuniform vec4 TS[16];\nuniform vec2 asp;\n"
             "in vec2 uv_in;\nin vec2 uvo_in;\nout vec4 o;\n", (int)(offsetof(ShaderEnv, main) / sizeof(float)));
   for (int i = 0; i < body.ntex; i++) {
     int kind = body.tex[i] & 0xFF;

@@ -1,4 +1,6 @@
+#ifndef __ANDROID__ /* there, SDL's own start-up calls main */
 #define SDL_MAIN_HANDLED
+#endif
 #include "app.h"
 
 #include <ctype.h>
@@ -153,6 +155,86 @@ static void text_center(TTF_Font *f, SDL_Color col, int y, const char *s) {
 
 static void text_right(TTF_Font *f, SDL_Color col, int right, int y, const char *s) {
   text(f, col, right - text_width(f, s), y, 0, s);
+}
+
+/* ------------------------------------------------------------------- touch */
+
+/* With a finger (or a mouse) there is no selection to move about: things are
+   pressed where they are. While a screen is drawn, everything that can be
+   pressed leaves a note of where it is and what it does; a touch is then
+   looked up in the notes of the frame before. Later notes lie on top. */
+
+typedef enum {
+  ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_PAUSE, ACT_SHUFFLE,
+  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ, ACT_PRESET, ACT_KEEP
+} Action;
+
+static bool g_touch; /* show the controls a finger needs, and take notes for them */
+
+enum { HIT_PIVOT = 1, HIT_ACT, HIT_ARTIST, HIT_ALBUM, HIT_SONG, HIT_KEY, HIT_FOUND, HIT_PICK, HIT_SET, HIT_VOL,
+       HIT_FULL, HIT_LIST, HIT_EQ }; /* the last two are dragged, the rest tapped */
+enum { LIST_ARTIST, LIST_ALBUM, LIST_SONG, LIST_FOUND, LIST_PICK };
+
+typedef struct {
+  SDL_Rect r;
+  int      kind, arg, step; /* step: for a list, the height of a row */
+} Hit;
+
+static Hit g_hits[512];
+static int g_hit_n;
+
+static void hit_step(int x, int y, int w, int h, int kind, int arg, int step) {
+  if (!g_touch || g_hit_n >= (int)(sizeof g_hits / sizeof g_hits[0])) return;
+  g_hits[g_hit_n++] = (Hit){{x, y, w, h}, kind, arg, step};
+}
+
+static void hit(int x, int y, int w, int h, int kind, int arg) {
+  hit_step(x, y, w, h, kind, arg, 0);
+}
+
+static SDL_Color button_back(void) {
+  SDL_Color c = mix(T()->panel, T()->dim, 0.3f);
+  c.a = 235;
+  return c;
+}
+
+/* A button with a word on it. */
+static void tbutton(int x, int y, int w, int h, const char *label, int kind, int arg) {
+  TTF_Font *f = font(REGULAR, 26);
+  fill(x, y, w, h, button_back());
+  text(f, T()->text, x + (w - text_width(f, label)) / 2, y + (h - 38) / 2, 0, label);
+  hit(x, y, w, h, kind, arg);
+}
+
+/* A triangle pointing right (dir 1) or left (-1). */
+static void tri(int x, int y, int size, int dir, SDL_Color c) {
+  for (int i = 0; i < size; i += 2) {
+    int h = size * (dir > 0 ? size - i : i + 2) / size;
+    fill(x + i, y + (size - h) / 2, 2, h, c);
+  }
+}
+
+/* Previous, play or pause, next: three buttons side by side, 324 wide. */
+static void transport(int x, int y, bool playing) {
+  static const Action acts[3] = {ACT_PREV, ACT_PAUSE, ACT_NEXT};
+  SDL_Color           c = T()->text;
+  for (int i = 0; i < 3; i++) {
+    int bx = x + i * 112, gx = bx + 32, gy = y + 24;
+    fill(bx, y, 100, 84, button_back());
+    if (i == 0) {
+      fill(gx, gy, 6, 36, c);
+      tri(gx + 6, gy, 30, -1, c);
+    } else if (i == 2) {
+      tri(gx, gy, 30, 1, c);
+      fill(gx + 30, gy, 6, 36, c);
+    } else if (playing) {
+      fill(gx + 4, gy, 10, 36, c);
+      fill(gx + 22, gy, 10, 36, c);
+    } else {
+      tri(gx + 3, gy, 34, 1, c);
+    }
+    hit(bx, y, 100, 84, HIT_ACT, acts[i]);
+  }
 }
 
 static void lower(char *out, size_t n, const char *s) {
@@ -645,7 +727,9 @@ static void draw_pivots(void) {
   int x = MARGIN - 4;
   for (int i = 0; i < PIVOT_COUNT; i++) {
     SDL_Color c = i == g_pivot ? T()->text : mix(T()->bg, T()->dim, 0.55f);
-    x += text(font(LIGHT, 84), c, x, 70, 0, names[i]) + 56;
+    int w = text(font(LIGHT, 84), c, x, 70, 0, names[i]);
+    hit(x - 24, 56, w + 48, 130, HIT_PIVOT, i);
+    x += w + 56;
   }
 }
 
@@ -667,13 +751,18 @@ static void draw_playbar(const char *hints) {
     fmt_time(dur, sizeof dur, pi.dur);
     snprintf(times, sizeof times, "%s%s / %s", pi.paused ? "paused   " : "", pos, dur);
     snprintf(sub, sizeof sub, "%s  \xC2\xB7  %s", pi.artist, pi.album);
-    text(font(SEMI, 32), T()->text, MARGIN + 136, BAR_TOP + 26, 1100, pi.title);
-    text(font(REGULAR, 24), T()->dim, MARGIN + 136, BAR_TOP + 76, 1100, sub);
+    text(font(SEMI, 32), T()->text, MARGIN + 136, BAR_TOP + 26, g_touch ? 880 : 1100, pi.title);
+    text(font(REGULAR, 24), T()->dim, MARGIN + 136, BAR_TOP + 76, g_touch ? 880 : 1100, sub);
     text_right(font(LIGHT, 32), T()->text, W - MARGIN, BAR_TOP + 26, times);
   } else {
     text(font(LIGHT, 32), T()->dim, MARGIN, BAR_TOP + 40, 0, "nothing playing");
   }
-  text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116, hints);
+  if (g_touch) { /* the song opens now playing; buttons instead of the reminder of which button does what */
+    hit(0, BAR_TOP, 1120, H - BAR_TOP, HIT_PIVOT, PIVOT_PLAYING);
+    if (pi.active) transport(1150, BAR_TOP + 44, !pi.paused);
+  } else {
+    text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116, hints);
+  }
   draw_toast();
 }
 
@@ -718,11 +807,13 @@ static void draw_collection(void) {
 
   /* artists */
   column_title(ARTIST_X, "ARTISTS", g_artist_count, g_col == 0);
+  hit_step(ARTIST_X - 14, LIST_TOP, ARTIST_W + 28, LIST_BOTTOM - LIST_TOP, HIT_LIST, LIST_ARTIST, 52);
   for (int row = 0; row < ARTIST_ROWS; row++) {
     int i = g_artist_scroll + row;
     if (i > g_artist_count) break;
     int  y   = LIST_TOP + row * 52;
     bool sel = i == g_artist_sel;
+    hit(ARTIST_X - 14, y, ARTIST_W + 14, 52, HIT_ARTIST, i);
     if (sel) row_highlight(ARTIST_X - 14, y, ARTIST_W + 14, 48, g_col == 0);
     SDL_Color c = sel && g_col == 0 ? T()->bg : T()->text;
     text(font(sel ? REGULAR : LIGHT, 30), c, ARTIST_X, y + 2, ARTIST_W - 14,
@@ -733,6 +824,7 @@ static void draw_collection(void) {
   int first, count;
   album_range(&first, &count);
   column_title(ALBUM_X, "ALBUMS", count, g_col == 1);
+  hit_step(ALBUM_X - 12, LIST_TOP, ALBUM_COLS * (TILE + TILE_GAP) + 12, LIST_BOTTOM - LIST_TOP, HIT_LIST, LIST_ALBUM, CELL_H);
   SDL_Rect clip = {ALBUM_X - 12, LIST_TOP - 10, ALBUM_COLS * (TILE + TILE_GAP) + 12, LIST_BOTTOM - LIST_TOP + 10};
   SDL_RenderSetClipRect(g_ren, &clip);
   for (int i = g_album_scroll * ALBUM_COLS; i < count; i++) {
@@ -740,6 +832,7 @@ static void draw_collection(void) {
     if (row > 2) break;
     AlbumRow *al = &g_albums[first + i];
     int       x = ALBUM_X + col * (TILE + TILE_GAP), y = LIST_TOP + row * CELL_H;
+    hit(x - 8, y - 8, TILE + 16, y + CELL_H > LIST_BOTTOM ? LIST_BOTTOM - y + 8 : CELL_H - 8, HIT_ALBUM, i);
     if (i == g_album_sel) row_highlight(x - 8, y - 8, TILE + 16, TILE + 16, g_col == 1);
     draw_art(al->key, g_lib->tracks[al->tracks[0]].path, al->name, x, y, TILE);
     text(font(REGULAR, 22), T()->text, x, y + TILE + 12, TILE, al->name);
@@ -750,12 +843,14 @@ static void draw_collection(void) {
   /* songs */
   AlbumRow *al = current_album();
   column_title(SONG_X, "SONGS", al ? al->count : 0, g_col == 2);
+  hit_step(SONG_X - 14, LIST_TOP, SONG_W + 28, LIST_BOTTOM - LIST_TOP, HIT_LIST, LIST_SONG, 48);
   for (int row = 0; al && row < SONG_ROWS; row++) {
     int i = g_song_scroll + row;
     if (i >= al->count) break;
     const Track *t   = &g_lib->tracks[al->tracks[i]];
     int          y   = LIST_TOP + row * 48;
     bool         sel = i == g_song_sel;
+    hit(SONG_X - 14, y, SONG_W + 14, 48, HIT_SONG, i);
     if (sel) row_highlight(SONG_X - 14, y, SONG_W + 14, 44, g_col == 2);
     SDL_Color c = sel && g_col == 2 ? T()->bg : T()->text;
     char      no[16] = "";
@@ -1072,6 +1167,7 @@ static void draw_search(void) {
     int  col = big ? (i - KEY_CHARS) * 2 : i % KEY_COLS, row = big ? KEY_CHARS / KEY_COLS : i / KEY_COLS;
     int  x = KEY_X + col * KEY_W, y = KEY_Y + row * KEY_H, w = (big ? 2 : 1) * KEY_W - 8, h = KEY_H - 8;
     bool sel = i == g_key_sel;
+    hit(x, y, w + 8, h + 8, HIT_KEY, i);
     if (sel && g_find_focus == 0)
       grad(x, y, w, h);
     else
@@ -1085,6 +1181,7 @@ static void draw_search(void) {
 
   /* the results */
   column_title(FIND_X, "RESULTS", g_found_count, g_find_focus == 1);
+  hit_step(FIND_X - 14, LIST_TOP, FIND_W + 28, LIST_BOTTOM - LIST_TOP, HIT_LIST, LIST_FOUND, 48);
   if (!g_query[0])
     text(font(LIGHT, 36), T()->dim, FIND_X, LIST_TOP + 8, 0, "type part of an artist, album or song name");
   else if (g_found_count == 0)
@@ -1095,6 +1192,7 @@ static void draw_search(void) {
     Found        f   = g_found[i];
     int          y   = LIST_TOP + row * 48;
     bool         sel = i == g_find_sel, lit = sel && g_find_focus == 1;
+    hit(FIND_X - 14, y, FIND_W + 14, 48, HIT_FOUND, i);
     AlbumRow    *al  = &g_albums[f.kind == FIND_ARTIST ? g_artists[f.index].first
                                  : f.kind == FIND_ALBUM ? f.index : album_of(f.index)];
     const char  *name, *kind;
@@ -1468,7 +1566,7 @@ static void draw_caption(const PlayerInfo *pi, const char *key) {
   snprintf(hint, sizeof hint, "%s%s     Cross: exit full screen     up / down: style",
            pi->paused ? "paused     " : "", viz_label());
   int hw = text_width(font(REGULAR, 22), hint);
-  text_a(font(REGULAR, 22), (SDL_Color){170, 174, 184, 255}, W - MARGIN - hw, H - 60, 0, hint, alpha);
+  if (!g_touch) text_a(font(REGULAR, 22), (SDL_Color){170, 174, 184, 255}, W - MARGIN - hw, H - 60, 0, hint, alpha);
 }
 
 /* ---- lyrics: the words of the song, scrolling in time with it ---- */
@@ -1614,6 +1712,24 @@ static void draw_playing_lyrics(const PlayerInfo *pi, const char *key) {
   }
 }
 
+/* What a finger needs on the now playing screen, along the top. With the
+   visualizer filling the screen it goes away after a few seconds, and a touch
+   brings it back. */
+static void draw_touch_strip(const PlayerInfo *pi) {
+  if (g_settings.viz_full && SDL_GetTicks() >= g_caption_until && !pi->paused) return;
+  const int y = 20, h = 84;
+  bool      milk = g_settings.visualizer == VIZ_MILK;
+  tbutton(MARGIN, y, 150, h, "back", HIT_ACT, ACT_BACK);
+  tbutton(260, y, 110, h, "-10s", HIT_ACT, ACT_LEFT);
+  transport(382, y, !pi->paused);
+  tbutton(718, y, 110, h, "+10s", HIT_ACT, ACT_RIGHT);
+  int x = W - MARGIN - 190;
+  tbutton(x, y, 190, h, "style \xE2\x80\xBA", HIT_ACT, ACT_DOWN);
+  tbutton(x -= 202, y, 190, h, "\xE2\x80\xB9 style", HIT_ACT, ACT_UP);
+  if (milk || g_settings.visualizer == VIZ_WARP) tbutton(x -= 202, y, 190, h, "next preset", HIT_ACT, ACT_PRESET);
+  if (milk) tbutton(x -= 152, y, 140, h, milk_kept() ? "let go" : "keep", HIT_ACT, ACT_KEEP);
+}
+
 static void draw_playing(void) {
   PlayerInfo pi;
   player_info(&pi);
@@ -1625,6 +1741,7 @@ static void draw_playing(void) {
   }
   char key[24];
   album_key(pi.artist, pi.album, key, sizeof key);
+  hit(0, 0, W, H, HIT_FULL, 0); /* anywhere that is not a button: the visualizer alone, or back */
   if (g_settings.visualizer == VIZ_ZUNE)
     draw_playing_zune(&pi, key);
   else if (g_settings.visualizer == VIZ_LYRICS)
@@ -1640,9 +1757,10 @@ static void draw_playing(void) {
     snprintf(hint, sizeof hint, "visualizer: %s (up / down)     %sCross: full screen     left / right: seek     Circle: back",
              viz_label(), g_settings.visualizer == VIZ_MILK ? (milk_kept() ? "L3: let presets change     R3: next preset     " : "L3: keep this preset     R3: next preset     ")
                           : presets ? "R3: next preset     " : "");
-    text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
+    if (!g_touch) text_right(font(REGULAR, 20), (SDL_Color){130, 134, 144, 255}, W - MARGIN, 1036, hint);
     if (pi.paused) text(font(SEMI, 24), T()->b, MARGIN, 1030, 0, "paused");
   }
+  if (g_touch) draw_touch_strip(&pi);
   draw_toast();
 }
 
@@ -1655,6 +1773,9 @@ enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VOLUME, SET_EQ, SET_VIZ, SET_LYRICS
 /* Google Drive only shows where a config.json has set it up; without one the
    app is a player for music on the console and nothing mentions Drive. */
 static bool set_hidden(int i) {
+#ifdef DT_NO_NET /* built without the internet: nothing to look up or fetch */
+  if (i == SET_LYRICS || i == SET_UPDATE) return true;
+#endif
   return !g_configured && (i == SET_SOURCE || i == SET_SIGNOUT);
 }
 
@@ -1752,6 +1873,12 @@ static void draw_settings(void) {
     }
     int  y   = LIST_TOP - 6 + (k - scroll) * 68;
     bool sel = i == g_set_sel;
+    hit(MARGIN - 14, y, W - 2 * MARGIN + 14, 66, HIT_SET, i);
+    if (g_touch && i == SET_VOLUME) {
+      tbutton(W - MARGIN - 250, y + 2, 116, 60, "-", HIT_VOL, -5);
+      tbutton(W - MARGIN - 122, y + 2, 116, 60, "+", HIT_VOL, 5);
+    }
+    if (g_touch && i == SET_VOLUME) hint = "";
     if (sel) grad(MARGIN - 14, y, 8, 62);
     text(font(sel ? REGULAR : LIGHT, 36), T()->text, MARGIN + 14, y, 560, label);
     text(font(REGULAR, 28), sel ? T()->a : T()->dim, 700, y + 4, W - MARGIN - 700, value);
@@ -1840,6 +1967,11 @@ static void draw_eq(void) {
   grad(MARGIN - 14, LIST_TOP - 6, 8, 62);
   text(font(REGULAR, 36), T()->text, MARGIN + 14, LIST_TOP - 6, 560, "equalizer");
   text(font(REGULAR, 28), T()->a, 700, LIST_TOP - 2, W - MARGIN - 700, g_eq_presets[g_settings.eq_preset].name);
+  if (g_touch) {
+    tbutton(W - MARGIN - 620, LIST_TOP - 18, 240, 70, "next preset", HIT_ACT, ACT_OK);
+    tbutton(W - MARGIN - 368, LIST_TOP - 18, 170, 70, "flat", HIT_ACT, ACT_SHUFFLE);
+    tbutton(W - MARGIN - 186, LIST_TOP - 18, 186, 70, "done", HIT_ACT, ACT_BACK);
+  }
 
   text_right(font(LIGHT, 20), T()->dim, EQ_X - 60, EQ_TOP - 14, "+12 dB");
   text_right(font(LIGHT, 20), T()->dim, EQ_X - 60, mid - 14, "0");
@@ -1853,6 +1985,7 @@ static void draw_eq(void) {
     SDL_Color c   = mix(T()->a, T()->b, (float)b / (EQ_BANDS - 1));
     char      val[16];
     snprintf(val, sizeof val, db[b] > 0 ? "+%d" : "%d", db[b]);
+    hit(cx - EQ_STEP / 2, EQ_TOP - 60, EQ_STEP, EQ_BOTTOM - EQ_TOP + 120, HIT_EQ, b);
     fill(cx - 3, EQ_TOP, 6, EQ_BOTTOM - EQ_TOP, T()->panel);
     if (db[b] > 0) fill(cx - 3, y, 6, mid - y, c);
     if (db[b] < 0) fill(cx - 3, mid, 6, y - mid, c);
@@ -1927,15 +2060,20 @@ static void draw_pick(void) {
     text_center(font(LIGHT, 40), T()->dim, 500, local ? "reading..." : "reading google drive...");
   } else if (picker_error()[0]) {
     text_center(font(LIGHT, 40), T()->b, 470, picker_error());
-    text_center(font(REGULAR, 26), T()->dim, 540, "Cross: try again");
+    if (g_touch)
+      tbutton((W - 260) / 2, 540, 260, 80, "try again", HIT_ACT, ACT_OK);
+    else
+      text_center(font(REGULAR, 26), T()->dim, 540, "Cross: try again");
   } else if (n == 0) {
     text_center(font(LIGHT, 40), T()->dim, 500, "no folders inside this one");
   }
+  hit_step(MARGIN - 14, LIST_TOP, W - 2 * MARGIN + 28, PICK_ROWS * 60, HIT_LIST, LIST_PICK, 60);
   for (int row = 0; row < PICK_ROWS; row++) {
     int i = g_pick_scroll + row;
     if (i >= n) break;
     int  y   = LIST_TOP + row * 60;
-    bool sel = i == g_pick_sel;
+    bool sel = i == g_pick_sel && !g_touch; /* a finger opens a folder where it is; nothing is selected */
+    hit(MARGIN - 14, y, W - 2 * MARGIN + 28, 60, HIT_PICK, i);
     if (sel) grad(MARGIN - 14, y, W - 2 * MARGIN + 28, 54);
     text(font(sel ? REGULAR : LIGHT, 34), sel ? T()->bg : T()->text, MARGIN + 6, y + 2,
          W - 2 * MARGIN - 20, picker_name(i));
@@ -1945,28 +2083,31 @@ static void draw_pick(void) {
   char        use[800];
   const char *leaf = strrchr(path, '/');
   if (picker_current_id()[0])
-    snprintf(use, sizeof use, "Triangle: use \"%s\"",
+    snprintf(use, sizeof use, g_touch ? "\"%s\"" : "Triangle: use \"%s\"",
              local ? (leaf && leaf[1] ? leaf + 1 : path) : (leaf && leaf[1] ? leaf + 2 : path));
   else
-    snprintf(use, sizeof use, "%s", local ? "Open a folder, then press Triangle to use it"
-                                          : "Triangle: use my whole Drive");
-  text(font(SEMI, 32), T()->text, MARGIN, BAR_TOP + 26, W - 2 * MARGIN, use);
-  text(font(LIGHT, 24), T()->dim, MARGIN, BAR_TOP + 76, W - 2 * MARGIN,
-       local && !source_ready()
+    snprintf(use, sizeof use, "%s", !local ? "Triangle: use my whole Drive"
+                                    : g_touch ? "Open the folder that holds your music"
+                                              : "Open a folder, then press Triangle to use it");
+  int room = g_touch ? 1080 : W - 2 * MARGIN;
+  text(font(SEMI, 32), T()->text, MARGIN, BAR_TOP + 26, room, use);
+  text(font(LIGHT, 24), T()->dim, MARGIN, BAR_TOP + 76, room,
+       g_touch ? "MP3 and FLAC files in the folder you use, and in the folders inside it, become your library."
+       : local && !source_ready()
            ? (g_configured ? "Pick the folder that holds your MP3 and FLAC files. A USB drive shows up as /mnt/usb0. Google Drive can be added in settings."
                            : "Pick the folder that holds your MP3 and FLAC files. A USB drive shows up as /mnt/usb0.")
            : "MP3 and FLAC files in the chosen folder, and in the folders inside it, become your library.");
-  text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116,
-             "Cross: open folder     Circle: back     Triangle: choose");
+  if (g_touch) {
+    tbutton(W - MARGIN - 610, BAR_TOP + 38, 190, 84, "back", HIT_ACT, ACT_BACK);
+    tbutton(W - MARGIN - 400, BAR_TOP + 38, 400, 84, "use this folder", HIT_ACT, ACT_SHUFFLE);
+  } else {
+    text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116,
+               "Cross: open folder     Circle: back     Triangle: choose");
+  }
   draw_toast();
 }
 
 /* ------------------------------------------------------------------- input */
-
-typedef enum {
-  ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT, ACT_OK, ACT_BACK, ACT_PAUSE, ACT_SHUFFLE,
-  ACT_PREV, ACT_NEXT, ACT_PIVOT_PREV, ACT_PIVOT_NEXT, ACT_OPTIONS, ACT_VIZ, ACT_PRESET, ACT_KEEP
-} Action;
 
 static Action key_action(SDL_Keycode k) {
   switch (k) {
@@ -1975,6 +2116,7 @@ static Action key_action(SDL_Keycode k) {
   case SDLK_LEFT:         return ACT_LEFT;
   case SDLK_RIGHT:        return ACT_RIGHT;
   case SDLK_RETURN:       return ACT_OK;
+  case SDLK_AC_BACK: /* a tablet's back */
   case SDLK_BACKSPACE:    return ACT_BACK;
   case SDLK_SPACE:        return ACT_PAUSE;
   case SDLK_r:            return ACT_SHUFFLE;
@@ -2261,6 +2403,198 @@ static void do_action(Action a) {
   }
 }
 
+/* ----------------------------------------------------------------- touches */
+
+static struct {
+  bool   down, moved, has;
+  int    x0, y0, x, y;
+  Hit    h;      /* the list or slider under the finger when it came down */
+  float  acc;    /* how far the list has been dragged and not yet moved, in pixels */
+  float  vel;    /* pixels a second, for the list to run on a little when let go */
+  Uint32 t;
+} g_t;
+
+static const Hit *hit_at(int x, int y, bool dragged) {
+  for (int i = g_hit_n - 1; i >= 0; i--) {
+    const Hit *h = &g_hits[i];
+    if ((h->kind >= HIT_LIST) != dragged) continue;
+    if (x >= h->r.x && x < h->r.x + h->r.w && y >= h->r.y && y < h->r.y + h->r.h) return h;
+  }
+  return NULL;
+}
+
+/* Moves a list by rows, wherever its selection is. */
+static void list_scroll(int list, int rows) {
+  int *at = NULL, max = 0, first, count;
+  switch (list) {
+  case LIST_ARTIST: at = &g_artist_scroll, max = g_artist_count + 1 - ARTIST_ROWS; break;
+  case LIST_ALBUM:
+    album_range(&first, &count);
+    at = &g_album_scroll, max = (count + ALBUM_COLS - 1) / ALBUM_COLS - 2;
+    break;
+  case LIST_SONG: {
+    AlbumRow *al = current_album();
+    at = &g_song_scroll, max = (al ? al->count : 0) - SONG_ROWS;
+    break;
+  }
+  case LIST_FOUND: at = &g_find_scroll, max = g_found_count - FIND_ROWS; break;
+  case LIST_PICK:  at = &g_pick_scroll, max = picker_count() - PICK_ROWS; break;
+  }
+  if (!at) return;
+  int v = *at + rows;
+  *at = v > max ? (max > 0 ? max : 0) : v < 0 ? 0 : v;
+}
+
+static void touch_scroll(void) {
+  int step = g_t.h.step > 0 ? g_t.h.step : 48;
+  for (; g_t.acc >= (float)step; g_t.acc -= (float)step) list_scroll(g_t.h.arg, 1);
+  for (; g_t.acc <= -(float)step; g_t.acc += (float)step) list_scroll(g_t.h.arg, -1);
+}
+
+static void eq_touch(int band, int y) {
+  int mid = (EQ_TOP + EQ_BOTTOM) / 2;
+  int db  = (int)lroundf((float)(mid - y) * 24.0f / (float)(EQ_BOTTOM - EQ_TOP));
+  db = db < -12 ? -12 : db > 12 ? 12 : db;
+  g_eq_sel = band;
+  if (db != eq_gains()[band]) eq_nudge(band, db - eq_gains()[band]);
+}
+
+static void touch_tap(int kind, int arg) {
+  switch (kind) {
+  case HIT_PIVOT:
+    g_pivot   = arg;
+    g_eq_open = false;
+    break;
+  case HIT_ACT: do_action((Action)arg); break;
+  case HIT_ARTIST:
+    if (arg > g_artist_count) break;
+    if (g_col == 0 && g_artist_sel == arg) { /* pressed again: play it */
+      collection_play();
+      break;
+    }
+    g_col = 0;
+    if (g_artist_sel != arg) g_album_sel = g_album_scroll = g_song_sel = g_song_scroll = 0;
+    g_artist_sel = arg;
+    clamp_selection();
+    break;
+  case HIT_ALBUM:
+    if (g_col == 1 && g_album_sel == arg) {
+      collection_play();
+      break;
+    }
+    g_col = 1;
+    if (g_album_sel != arg) g_song_sel = g_song_scroll = 0;
+    g_album_sel = arg;
+    clamp_selection();
+    break;
+  case HIT_SONG:
+    g_col      = 2;
+    g_song_sel = arg;
+    clamp_selection();
+    collection_play();
+    break;
+  case HIT_KEY:
+    g_find_focus = 0;
+    g_key_sel    = arg;
+    search_press();
+    break;
+  case HIT_FOUND:
+    if (arg >= g_found_count) break;
+    g_find_focus = 1;
+    g_find_sel   = arg;
+    search_play();
+    break;
+  case HIT_PICK:
+    if (arg >= picker_count() || picker_loading()) break;
+    g_pick_sel = arg;
+    do_action(ACT_OK);
+    break;
+  case HIT_SET:
+    g_set_sel = arg;
+    settings_activate();
+    break;
+  case HIT_VOL: volume_step(arg); break;
+  case HIT_FULL: {
+    PlayerInfo pi;
+    player_info(&pi);
+    if (g_settings.viz_full && SDL_GetTicks() >= g_caption_until && !pi.paused)
+      show_caption(); /* the first touch only brings the buttons back */
+    else
+      do_action(ACT_OK);
+    break;
+  }
+  }
+}
+
+static void touch_down(int x, int y) {
+  g_t.down = true, g_t.moved = false;
+  g_t.x0 = g_t.x = x, g_t.y0 = g_t.y = y;
+  g_t.acc = g_t.vel = 0;
+  g_t.t = SDL_GetTicks();
+  const Hit *h = hit_at(x, y, true);
+  g_t.has = h != NULL;
+  if (h) g_t.h = *h;
+  if (h && h->kind == HIT_EQ) eq_touch(h->arg, y);
+}
+
+static void touch_move(int x, int y) {
+  if (!g_t.down) return;
+  Uint32 now = SDL_GetTicks();
+  int    dy  = y - g_t.y;
+  float  dt  = (float)(now - g_t.t) / 1000.0f;
+  if (abs(x - g_t.x0) > 24 || abs(y - g_t.y0) > 24) g_t.moved = true;
+  if (g_t.has && g_t.h.kind == HIT_EQ) {
+    eq_touch(g_t.h.arg, y);
+  } else if (g_t.has && g_t.moved) { /* the list follows the finger */
+    g_t.acc -= (float)dy;
+    if (dt > 0.001f) g_t.vel = 0.6f * g_t.vel - 0.4f * (float)dy / dt;
+    touch_scroll();
+  }
+  g_t.x = x, g_t.y = y;
+  if (dt > 0.001f) g_t.t = now;
+}
+
+static void touch_up(int x, int y) {
+  if (!g_t.down) return;
+  g_t.down = false;
+  if (g_t.moved || (g_t.has && g_t.h.kind == HIT_EQ)) {
+    if (SDL_GetTicks() - g_t.t > 120) g_t.vel = 0; /* it had stopped before it was let go */
+    return;
+  }
+  g_t.vel = 0;
+  const Hit *h = hit_at(x, y, false);
+  if (h) touch_tap(h->kind, h->arg);
+}
+
+/* A list let go while moving runs on, slowing down. */
+static void touch_run(float dt) {
+  if (g_t.down) return;
+  if (!g_t.has || g_t.h.kind != HIT_LIST || fabsf(g_t.vel) < 80) {
+    g_t.vel = 0;
+    return;
+  }
+  g_t.acc += g_t.vel * dt;
+  g_t.vel *= expf(-3.0f * dt);
+  touch_scroll();
+}
+
+#ifdef __ANDROID__
+#include <jni.h>
+
+/* The app's fonts and presets travel inside the APK as one zip; the Java
+   side unpacks it into the app's own storage the first time. */
+static bool android_prepare(void) {
+  JNIEnv   *env = SDL_AndroidGetJNIEnv();
+  jobject   act = SDL_AndroidGetActivity();
+  jclass    cls = (*env)->GetObjectClass(env, act);
+  jmethodID m   = (*env)->GetMethodID(env, cls, "prepareAssets", "()Z");
+  bool      ok  = m && (*env)->CallBooleanMethod(env, act, m);
+  (*env)->DeleteLocalRef(env, cls);
+  (*env)->DeleteLocalRef(env, act);
+  return ok;
+}
+#endif
+
 /* -------------------------------------------------------------------- main */
 
 static Action script_action(char c) {
@@ -2291,6 +2625,13 @@ int main(int argc, char *argv[]) {
   snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "/data/homebrew/GuZic/data");
   make_dir("/data/homebrew/GuZic");
   argc = 1; /* the system's launch arguments are not ours */
+#elif defined(__ANDROID__)
+  /* On a tablet everything lives in the app's own storage, and a finger does the work. */
+  const char *config_path = "/nonexistent/config.json";
+  snprintf(g_cfg.assets_dir, sizeof g_cfg.assets_dir, "%s/assets", SDL_AndroidGetInternalStoragePath());
+  snprintf(g_cfg.data_dir, sizeof g_cfg.data_dir, "%s/data", SDL_AndroidGetInternalStoragePath());
+  g_touch = true;
+  argc    = 1;
 #else
   const char *config_path = "config.json";
   snprintf(g_cfg.assets_dir, sizeof g_cfg.assets_dir, "assets");
@@ -2327,6 +2668,7 @@ int main(int argc, char *argv[]) {
   g_configured = config_load(config_path);
   if (!g_configured) log_msg("config: %s is missing or incomplete", config_path);
   settings_load();
+  if (getenv("GUZIC_TOUCH")) g_touch = true;
 
   SDL_SetMainReady();
   /* On the console the screen belongs to the graphics kit, not to SDL. */
@@ -2345,6 +2687,12 @@ int main(int argc, char *argv[]) {
   }
   g_ren = gx_init(APP_NAME, W, H, windowed, selftest != NULL);
   if (!g_ren) return 1;
+#ifdef __ANDROID__
+  if (!android_prepare()) log_msg("android: the app's files could not be unpacked");
+  /* Android asks the person whether the app may read their music. */
+  SDL_AndroidRequestPermission(SDL_GetAndroidSDKVersion() >= 33 ? "android.permission.READ_MEDIA_AUDIO"
+                                                                : "android.permission.READ_EXTERNAL_STORAGE");
+#endif
 
   srand((unsigned)time(NULL));
   http_init();
@@ -2407,7 +2755,7 @@ int main(int argc, char *argv[]) {
     Uint64    frame_start = SDL_GetPerformanceCounter();
     SDL_Event ev;
     /* while a visualizer runs, frames follow one another without waiting */
-    bool quick = lively || stick_busy();
+    bool quick = lively || stick_busy() || g_t.down || g_t.vel != 0;
     bool have  = quick ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, 50);
     while (have) {
       switch (ev.type) {
@@ -2424,6 +2772,23 @@ int main(int argc, char *argv[]) {
         if (ev.key.keysym.sym == SDLK_EQUALS) volume_step(5);
         do_action(key_action(ev.key.keysym.sym));
         break;
+      case SDL_MOUSEBUTTONDOWN: /* a finger arrives as a mouse too */
+      case SDL_MOUSEBUTTONUP:
+      case SDL_MOUSEMOTION: {
+        int x, y;
+        if (ev.type == SDL_MOUSEMOTION) {
+          gx_point(ev.motion.x, ev.motion.y, &x, &y);
+          touch_move(x, y);
+        } else if (ev.button.button == SDL_BUTTON_LEFT) {
+          gx_point(ev.button.x, ev.button.y, &x, &y);
+          if (ev.type == SDL_MOUSEBUTTONUP)
+            touch_up(x, y);
+          else if (g_touch)
+            touch_down(x, y);
+          g_touch = true; /* the first press with a mouse brings the buttons out */
+        }
+        break;
+      }
       case SDL_CONTROLLERBUTTONDOWN: {
         Action a = button_action(ev.cbutton.button);
         /* pushing the stick hard can click it by accident */
@@ -2467,6 +2832,7 @@ int main(int argc, char *argv[]) {
       stick_then = t;
       stick_run(dt > 0.05f ? 0.05f : dt);
       volume_run(dt > 0.05f ? 0.05f : dt);
+      touch_run(dt > 0.05f ? 0.05f : dt);
     }
     if (g_save_at && SDL_GetTicks() >= g_save_at) {
       g_save_at = 0;
@@ -2520,6 +2886,7 @@ int main(int argc, char *argv[]) {
     g_frame++;
     art_pump();
     viz_update();
+    g_hit_n = 0;
     fill(0, 0, W, H, T()->bg);
     switch (current_screen()) {
     case SCR_SETUP:      draw_setup(); break;
@@ -2538,7 +2905,23 @@ int main(int argc, char *argv[]) {
          screenshot a little after the last one */
       if (g_frame >= 30 && g_frame % 6 == 0 && script_pos < script_len) {
         char c = script[script_pos++];
-        if (c == 'J' || c == 'H' || c == 'Z') /* the left stick: right down, half down, let go */
+        if (c == '@' || c == '~') { /* a tap "@x,y;" or a drag "~x,y,x,y;" */
+          int v[4] = {0}, n = 0;
+          for (; script_pos < script_len && script[script_pos] != ';'; script_pos++) {
+            char d = script[script_pos];
+            if (d == ',')
+              n++;
+            else if (isdigit((unsigned char)d) && n < 4)
+              v[n] = v[n] * 10 + (d - '0');
+          }
+          script_pos++;
+          touch_down(v[0], v[1]);
+          for (int k = 1; c == '~' && k <= 8; k++) {
+            SDL_Delay(10);
+            touch_move(v[0] + (v[2] - v[0]) * k / 8, v[1] + (v[3] - v[1]) * k / 8);
+          }
+          touch_up(c == '~' ? v[2] : v[0], c == '~' ? v[3] : v[1]);
+        } else if (c == 'J' || c == 'H' || c == 'Z') /* the left stick: right down, half down, let go */
           g_stick[1] = c == 'J' ? 1.0f : c == 'H' ? 0.6f : 0.0f;
         else if (c == '+' || c == '-' || c == '=') /* the right stick: up, down, let go */
           g_rstick = c == '+' ? -1.0f : c == '-' ? 1.0f : 0.0f;
