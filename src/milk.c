@@ -1678,13 +1678,26 @@ void milk_benchmark(int presets, int frames) {
 #include "glx.h"
 
 static int small_picture(unsigned char *px, int room) {
-  int w = GL_W, h = GL_H, level = 0;
   glBindTexture(GL_TEXTURE_2D, g_gl_tex);
   glGenerateMipmap(GL_TEXTURE_2D);
-  for (; level < 12 && (w > 64 || h > 64); level++) /* the first reduction that is small enough */
-    w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
+#ifndef DT_GLES
+  int w = 0, h = 0, level = 0;
+  for (; level < 12; level++) { /* the first reduction that is small enough */
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &h);
+    if (w <= 64 && h <= 64) break;
+  }
+  if (w <= 0 || h <= 0 || w * h * 4 > room) return 0;
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, px);
+#else
+  /* OpenGL ES cannot hand a texture back, only what a framebuffer holds.
+     This reads differently enough that its verdicts are not to be compared
+     with the ones above: use it to compare one OpenGL ES build with another. */
+  int w = GL_W, h = GL_H, level = 0;
+  for (; level < 12 && (w > 64 || h > 64); level++) w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
   if (w * h * 4 > room) return 0;
-  GLuint fbo = 0; /* read back through a framebuffer, which every kind of OpenGL can do */
+  GLuint fbo = 0;
   GLint  was = 0;
   glGetIntegerv(GL_FRAMEBUFFER_BINDING, &was);
   glGenFramebuffers(1, &fbo);
@@ -1692,8 +1705,9 @@ static int small_picture(unsigned char *px, int room) {
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_gl_tex, level);
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
   glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)was); /* the engine expects its own to still be there */
+  glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)was);
   glDeleteFramebuffers(1, &fbo);
+#endif
   return w * h;
 }
 
