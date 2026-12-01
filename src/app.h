@@ -9,7 +9,7 @@
 #include "gx.h" /* drawing through the graphics chip; also brings in SDL */
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.8.0"
+#define APP_VERSION "0.9.0"
 
 /* ---------------------------------------------------------------- util.c */
 
@@ -27,6 +27,7 @@ typedef struct {
 extern Config g_cfg;
 
 enum { SOURCE_DRIVE, SOURCE_LOCAL };
+#define EQ_BANDS 10
 enum { VIZ_ZUNE, VIZ_SPECTRUM, VIZ_SCOPE, VIZ_FIRE, VIZ_WARP, VIZ_RADIAL, VIZ_LYRICS, VIZ_MILK, VIZ_RIBBON, VIZ_NEBULA,
        VIZ_EARTH, VIZ_COUNT };
 
@@ -41,6 +42,9 @@ typedef struct {
   bool viz_full;         /* the visualizer fills the screen */
   bool online_lyrics;    /* may ask lrclib.net for lyrics (sends title, artist, album) */
   int  theme;            /* index into the UI's theme table */
+  int  volume;           /* 0..100 */
+  int  eq_preset;        /* index into the UI's equalizer presets; the last is "custom" */
+  int  eq[EQ_BANDS];     /* the custom equalizer, in dB, -12..12 */
 } Settings;
 
 extern Settings g_settings;
@@ -205,6 +209,8 @@ void player_prev(void);
 void player_seek_rel(double seconds);
 void player_info(PlayerInfo *info);
 int  player_tap(float *out, int n);   /* the most recent n mono samples being heard */
+void player_set_volume(int percent);  /* 0..100 */
+void player_set_eq(const int *db);    /* EQ_BANDS gains in dB, an octave apart from 31 Hz; NULL = off */
 
 /* ----------------------------------------------------------------- viz.c */
 

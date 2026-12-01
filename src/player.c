@@ -7,6 +7,7 @@
  */
 #include "app.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,11 @@
 
 #define CHUNK_FRAMES 4096
 #define TAP_SIZE 4096
+#define MAX_CH 8
+
+typedef struct {
+  float b0, b1, b2, a1, a2;
+} Biquad;
 
 static struct {
   SDL_AudioDeviceID dev;
@@ -37,7 +43,15 @@ static struct {
 
   float tap[TAP_SIZE]; /* what is being heard, mono, for the visualizer */
   int   tap_pos;
-} P;
+
+  /* The equalizer: one peaking filter a band, run one after another on what
+     goes to the device, and a gain that leaves room for what they add. */
+  bool   eq_on;
+  Biquad eq[EQ_BANDS];
+  float  eq_z[EQ_BANDS][MAX_CH][2];
+  float  eq_pre;
+  float  vol, vol_now; /* asked for, and where the glide towards it has got to */
+} P = {.vol = 1, .vol_now = 1, .eq_pre = 1};
 
 static void close_track(void) {
   if (!P.open) return;
@@ -127,16 +141,89 @@ static void audio_cb(void *user, Uint8 *out, int len) {
   }
   if (filled < len) memset(out + filled, P.spec.silence, (size_t)(len - filled));
 
-  /* The device was opened as 16-bit, so the output can be read directly. */
-  const int16_t *pcm    = (const int16_t *)out;
-  int            ch     = P.spec.channels;
-  int            frames = len / (int)sizeof(int16_t) / ch;
+  /* The device was opened as 16-bit, so the output can be worked on directly:
+     equalizer, then the visualizer's copy, then the volume (so a quiet room
+     still gets a lively picture). */
+  int16_t *pcm    = (int16_t *)out;
+  int      ch     = P.spec.channels;
+  int      frames = len / (int)sizeof(int16_t) / ch;
+  bool     eq     = P.eq_on && ch <= MAX_CH;
   for (int i = 0; i < frames; i++) {
-    int sum = 0;
-    for (int c = 0; c < ch; c++) sum += pcm[i * ch + c];
-    P.tap[P.tap_pos] = (float)sum / (32768.0f * (float)ch);
+    float sum = 0;
+    P.vol_now += (P.vol - P.vol_now) * 0.002f;
+    for (int c = 0; c < ch; c++) {
+      float x = (float)pcm[i * ch + c] / 32768.0f;
+      if (eq) {
+        x *= P.eq_pre;
+        for (int b = 0; b < EQ_BANDS; b++) {
+          const Biquad *q = &P.eq[b];
+          float        *z = P.eq_z[b][c];
+          float         y = q->b0 * x + z[0];
+          z[0] = q->b1 * x - q->a1 * y + z[1];
+          z[1] = q->b2 * x - q->a2 * y;
+          if (fabsf(z[0]) < 1e-18f) z[0] = 0; /* very small numbers are very slow */
+          if (fabsf(z[1]) < 1e-18f) z[1] = 0;
+          x = y;
+        }
+        /* what still goes over the top is bent rather than cut off */
+        float mag = fabsf(x);
+        if (mag > 0.8f) x = copysignf(0.8f + 0.2f * tanhf((mag - 0.8f) / 0.2f), x);
+      }
+      sum += x;
+      x *= P.vol_now * 32767.0f;
+      pcm[i * ch + c] = (int16_t)(x > 32767.0f ? 32767.0f : x < -32768.0f ? -32768.0f : x);
+    }
+    P.tap[P.tap_pos] = sum / (float)ch;
     P.tap_pos        = (P.tap_pos + 1) % TAP_SIZE;
   }
+}
+
+void player_set_volume(int percent) {
+  float v = (float)(percent < 0 ? 0 : percent > 100 ? 100 : percent) / 100.0f;
+  if (P.dev) SDL_LockAudioDevice(P.dev);
+  P.vol = v * v; /* nearer to how loudness is heard than a straight line */
+  if (P.dev) SDL_UnlockAudioDevice(P.dev);
+}
+
+void player_set_eq(const int *db) {
+  static const float hz[EQ_BANDS] = {31.25f, 62.5f, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+  Biquad             eq[EQ_BANDS];
+  bool               on   = false;
+  double             rate = P.spec.freq > 0 ? P.spec.freq : 48000;
+  for (int b = 0; b < EQ_BANDS; b++) {
+    double gain = db ? (db[b] < -12 ? -12 : db[b] > 12 ? 12 : db[b]) : 0;
+    eq[b] = (Biquad){1, 0, 0, 0, 0};
+    if (gain == 0 || hz[b] >= rate * 0.45) continue;
+    on = true;
+    double A = pow(10.0, gain / 40.0), w = 2.0 * M_PI * hz[b] / rate;
+    double alpha = sin(w) / (2.0 * 1.41), a0 = 1.0 + alpha / A; /* an octave wide */
+    eq[b].b0 = (float)((1.0 + alpha * A) / a0);
+    eq[b].b1 = (float)(-2.0 * cos(w) / a0);
+    eq[b].b2 = (float)((1.0 - alpha * A) / a0);
+    eq[b].a1 = eq[b].b1;
+    eq[b].a2 = (float)((1.0 - alpha / A) / a0);
+  }
+  /* How much louder the loudest pitch comes out; most of that is taken off
+     everything so boosted music stays clear of the top. */
+  double peak = 0;
+  for (int k = 0; on && k < 96; k++) {
+    double f = 20.0 * pow(1000.0, k / 95.0), w = 2.0 * M_PI * f / rate, total = 0;
+    if (f >= rate * 0.5) break;
+    for (int b = 0; b < EQ_BANDS; b++) {
+      double c1 = cos(w), s1 = sin(w), c2 = cos(2 * w), s2 = sin(2 * w);
+      double nr = eq[b].b0 + eq[b].b1 * c1 + eq[b].b2 * c2, ni = -(eq[b].b1 * s1 + eq[b].b2 * s2);
+      double dr = 1.0 + eq[b].a1 * c1 + eq[b].a2 * c2, di = -(eq[b].a1 * s1 + eq[b].a2 * s2);
+      total += 10.0 * log10((nr * nr + ni * ni) / (dr * dr + di * di));
+    }
+    if (total > peak) peak = total;
+  }
+  log_msg("player: equalizer %s, loudest pitch %+.1f dB", on ? "on" : "off", peak);
+  if (P.dev) SDL_LockAudioDevice(P.dev);
+  memcpy(P.eq, eq, sizeof eq);
+  if (on && !P.eq_on) memset(P.eq_z, 0, sizeof P.eq_z);
+  P.eq_on  = on;
+  P.eq_pre = (float)pow(10.0, -0.7 * peak / 20.0);
+  if (P.dev) SDL_UnlockAudioDevice(P.dev);
 }
 
 int player_tap(float *out, int n) {

@@ -66,6 +66,10 @@ from a `cover.jpg` beside them. Lyrics come from a `.lrc` file beside a song.
 - **Music source**: a folder on the console or a USB drive, played in place.
   Optionally, for people who set it up themselves, a Google Drive folder that
   is downloaded once and kept in sync (see below).
+- **Equalizer**: ten bands with presets (bass boost, rock, vocal and so on)
+  or your own setting, under settings.
+- **Volume**: the right stick turns the app's own volume up and down from any
+  screen.
 - **Themes**: pink-to-orange by default, with more in settings.
 - **Updates**: checks this repository's GitHub releases and installs a newer
   build from settings.
@@ -171,6 +175,7 @@ uploads the app folder to the console.
 |---|---|
 | D-pad | Move; left and right change column |
 | Left stick | Move through a list; push further, or hold it over, to go faster |
+| Right stick | Up and down: volume |
 | Cross | Play the artist, album or song |
 | Circle | Back |
 | Square | Pause / resume |
@@ -188,6 +193,10 @@ reach them, then Cross plays one and Triangle shows it in the collection.
 
 On the now playing screen, left and right seek 10 seconds, up and down change
 the visualizer, and Cross switches it between framed and full screen. In the folder picker, Triangle chooses the folder.
+
+In the equalizer (settings, then "equalizer"), left and right pick a band, up
+and down set its level, Cross steps through the presets and Triangle goes
+back to flat. Changing a band makes the setting "custom", which is kept.
 
 On Linux: arrows, Enter, Backspace, Space, `R`, `[` `]`, Tab, `O`, `V`, `N`, `K`, Esc.
 

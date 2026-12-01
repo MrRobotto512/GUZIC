@@ -138,6 +138,7 @@ static int get_int(const cJSON *root, const char *key, int fallback) {
 void settings_load(void) {
   char path[600];
   memset(&g_settings, 0, sizeof g_settings);
+  g_settings.volume = 100;
   data_path(path, sizeof path, "settings.json");
   char *text = read_file(path, NULL);
   if (!text) return;
@@ -157,6 +158,15 @@ void settings_load(void) {
   g_settings.online_lyrics = get_int(root, "online_lyrics", 0) != 0;
   if (g_settings.visualizer < 0 || g_settings.visualizer >= VIZ_COUNT) g_settings.visualizer = 0;
   if (g_settings.theme < 0) g_settings.theme = 0;
+  g_settings.volume    = get_int(root, "volume", 100);
+  g_settings.eq_preset = get_int(root, "eq_preset", 0);
+  if (g_settings.volume < 0 || g_settings.volume > 100) g_settings.volume = 100;
+  const cJSON *eq = cJSON_GetObjectItemCaseSensitive(root, "eq");
+  for (int i = 0; i < EQ_BANDS; i++) {
+    const cJSON *v  = cJSON_IsArray(eq) ? cJSON_GetArrayItem(eq, i) : NULL;
+    int          db = cJSON_IsNumber(v) ? v->valueint : 0;
+    g_settings.eq[i] = db < -12 ? -12 : db > 12 ? 12 : db;
+  }
   cJSON_Delete(root);
 }
 
@@ -173,6 +183,9 @@ bool settings_save(void) {
   cJSON_AddNumberToObject(root, "theme", g_settings.theme);
   cJSON_AddNumberToObject(root, "viz_full", g_settings.viz_full ? 1 : 0);
   cJSON_AddNumberToObject(root, "online_lyrics", g_settings.online_lyrics ? 1 : 0);
+  cJSON_AddNumberToObject(root, "volume", g_settings.volume);
+  cJSON_AddNumberToObject(root, "eq_preset", g_settings.eq_preset);
+  cJSON_AddItemToObject(root, "eq", cJSON_CreateIntArray(g_settings.eq, EQ_BANDS));
   char *text = cJSON_PrintUnformatted(root);
   data_path(path, sizeof path, "settings.json");
   bool ok = text && write_file(path, text);

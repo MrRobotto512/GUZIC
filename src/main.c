@@ -355,6 +355,98 @@ static void draw_toast(void) {
   text(font(REGULAR, 30), T()->bg, (W - tw) / 2, 832, 0, g_toast);
 }
 
+/* ------------------------------------------------------------------- sound */
+
+static const struct {
+  const char *name;
+  int         db[EQ_BANDS]; /* 31 Hz, then an octave up each time, to 16 kHz */
+} g_eq_presets[] = {
+    {"flat", {0}},
+    {"bass boost", {6, 5, 4, 2, 0, 0, 0, 0, 0, 0}},
+    {"treble boost", {0, 0, 0, 0, 0, 1, 2, 4, 5, 6}},
+    {"rock", {5, 4, 3, 1, -1, -1, 1, 3, 4, 5}},
+    {"pop", {-1, 0, 2, 4, 5, 4, 2, 0, -1, -1}},
+    {"hip hop", {5, 5, 3, 1, -1, -1, 1, 0, 2, 3}},
+    {"electronic", {5, 4, 1, 0, -2, 1, 1, 2, 4, 5}},
+    {"jazz", {3, 3, 1, 2, -1, -1, 0, 1, 3, 4}},
+    {"classical", {4, 3, 2, 1, 0, 0, 0, 1, 2, 3}},
+    {"vocal", {-3, -2, 0, 2, 4, 4, 3, 1, 0, -1}},
+    {"loudness", {6, 4, 1, 0, -1, -1, 0, 1, 4, 5}},
+    {"custom", {0}},
+};
+#define EQ_PRESETS ((int)(sizeof g_eq_presets / sizeof g_eq_presets[0]))
+#define EQ_CUSTOM (EQ_PRESETS - 1)
+
+static Uint32 g_save_at; /* settings changed by something held down are saved once it stops */
+static bool   g_eq_open; /* the equalizer, opened from settings */
+static int    g_eq_sel;
+
+static const int *eq_gains(void) {
+  int p = g_settings.eq_preset;
+  if (p < 0 || p >= EQ_PRESETS) p = g_settings.eq_preset = 0;
+  return p == EQ_CUSTOM ? g_settings.eq : g_eq_presets[p].db;
+}
+
+static void eq_apply(void) {
+  player_set_eq(eq_gains());
+  g_save_at = SDL_GetTicks() + 800;
+}
+
+static void eq_preset(int p) {
+  g_settings.eq_preset = (p + EQ_PRESETS) % EQ_PRESETS;
+  eq_apply();
+}
+
+/* Moving a slider turns whatever was playing into the custom setting. */
+static void eq_nudge(int band, int delta) {
+  if (g_settings.eq_preset != EQ_CUSTOM) {
+    memcpy(g_settings.eq, eq_gains(), sizeof g_settings.eq);
+    g_settings.eq_preset = EQ_CUSTOM;
+  }
+  int v = g_settings.eq[band] + delta;
+  g_settings.eq[band] = v < -12 ? -12 : v > 12 ? 12 : v;
+  eq_apply();
+}
+
+static float  g_rstick;         /* the right stick, up and down: -1 to 1 */
+static float  g_vol = -1;       /* the volume with its fraction, while the stick moves it */
+static Uint32 g_vol_show_until;
+
+static void volume_set(float v) {
+  g_vol = v < 0 ? 0 : v > 100 ? 100 : v;
+  int whole = (int)(g_vol + 0.5f);
+  if (whole != g_settings.volume) {
+    g_settings.volume = whole;
+    player_set_volume(whole);
+    g_save_at = SDL_GetTicks() + 800;
+  }
+  g_vol_show_until = SDL_GetTicks() + 1600;
+}
+
+static void volume_step(int delta) {
+  volume_set((float)(g_settings.volume + delta));
+}
+
+static void volume_run(float dt) {
+  float push = (fabsf(g_rstick) - 0.3f) / 0.7f;
+  if (push <= 0) return;
+  if (push > 1) push = 1;
+  if (g_vol < 0 || (int)(g_vol + 0.5f) != g_settings.volume) g_vol = (float)g_settings.volume;
+  volume_set(g_vol + (g_rstick < 0 ? 1.0f : -1.0f) * (12.0f + 68.0f * push * push) * dt);
+}
+
+static void draw_volume(void) {
+  if (SDL_GetTicks() >= g_vol_show_until) return;
+  char num[16];
+  int  x = W - MARGIN - 440, y = 22, bar = 220;
+  snprintf(num, sizeof num, "%d", g_settings.volume);
+  fill(x, y, 440, 64, T()->panel);
+  text(font(LIGHT, 26), T()->text, x + 22, y + 13, 0, "volume");
+  fill(x + 136, y + 29, bar, 6, mix(T()->panel, T()->dim, 0.5f));
+  if (g_settings.volume > 0) grad(x + 136, y + 29, bar * g_settings.volume / 100, 6);
+  text_right(font(REGULAR, 26), T()->text, x + 418, y + 13, num);
+}
+
 static void play_tracks(const int *tracks, int count, int start, bool shuffle) {
   if (count <= 0) {
     toast("Nothing to play yet.");
@@ -379,7 +471,7 @@ static void play_tracks(const int *tracks, int count, int start, bool shuffle) {
 
 /* ---------------------------------------------------------------- app flow */
 
-typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_COLLECTION, SCR_SEARCH, SCR_PLAYING, SCR_SETTINGS } Screen;
+typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_COLLECTION, SCR_SEARCH, SCR_PLAYING, SCR_SETTINGS, SCR_EQ } Screen;
 enum { PIVOT_COLLECTION, PIVOT_SEARCH, PIVOT_PLAYING, PIVOT_SETTINGS, PIVOT_COUNT };
 
 static bool g_configured;
@@ -395,6 +487,7 @@ static Screen current_screen(void) {
   if (g_picking) return SCR_PICK;
   if (g_signing) return g_configured ? SCR_SIGNIN : SCR_SETUP;
   if (!source_ready()) return SCR_PICK;
+  if (g_pivot == PIVOT_SETTINGS && g_eq_open) return SCR_EQ;
   return g_pivot == PIVOT_PLAYING ? SCR_PLAYING : g_pivot == PIVOT_SETTINGS ? SCR_SETTINGS
          : g_pivot == PIVOT_SEARCH ? SCR_SEARCH : SCR_COLLECTION;
 }
@@ -1555,7 +1648,9 @@ static void draw_playing(void) {
 
 /* ---------------------------------------------------------------- settings */
 
-enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VIZ, SET_LYRICS, SET_THEME, SET_ART, SET_UPDATE, SET_SIGNOUT, SET_COUNT };
+enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VOLUME, SET_EQ, SET_VIZ, SET_LYRICS, SET_THEME, SET_ART, SET_UPDATE,
+       SET_SIGNOUT, SET_COUNT };
+#define SET_ROWS 9 /* on screen at once */
 
 /* Google Drive only shows where a config.json has set it up; without one the
    app is a player for music on the console and nothing mentions Drive. */
@@ -1575,9 +1670,23 @@ static void draw_settings(void) {
   draw_pivots();
   bool local = g_settings.source == SOURCE_LOCAL;
   if (set_hidden(g_set_sel)) settings_step(1);
-  int shown = 0;
+  int        ids[SET_COUNT], n = 0, at = 0;
+  static int scroll;
   for (int i = 0; i < SET_COUNT; i++) {
     if (set_hidden(i)) continue;
+    if (i == g_set_sel) at = n;
+    ids[n++] = i;
+  }
+  if (at < scroll) scroll = at;
+  if (at >= scroll + SET_ROWS) scroll = at - SET_ROWS + 1;
+  if (scroll > n - SET_ROWS) scroll = n > SET_ROWS ? n - SET_ROWS : 0;
+  if (n > SET_ROWS) { /* a mark at the side for where the list has got to */
+    int track = SET_ROWS * 68 - 10, len = track * SET_ROWS / n;
+    fill(W - MARGIN + 30, LIST_TOP, 4, track, T()->panel);
+    grad(W - MARGIN + 30, LIST_TOP + (track - len) * scroll / (n - SET_ROWS), 4, len);
+  }
+  for (int k = scroll; k < n && k < scroll + SET_ROWS; k++) {
+    int         i     = ids[k];
     const char *label = "", *hint = "";
     char        value[600] = "";
     switch (i) {
@@ -1597,6 +1706,16 @@ static void draw_settings(void) {
       label = local ? "rescan folder" : "sync now";
       sync_summary(value, sizeof value);
       hint = local ? "look for new and removed files" : "fetch new music from google drive";
+      break;
+    case SET_VOLUME:
+      label = "volume";
+      snprintf(value, sizeof value, "%d", g_settings.volume);
+      hint = "left and right change it; so does the right stick, on any screen";
+      break;
+    case SET_EQ:
+      label = "equalizer";
+      snprintf(value, sizeof value, "%s", g_eq_presets[g_settings.eq_preset % EQ_PRESETS].name);
+      hint = "press to choose a preset or set the ten bands yourself";
       break;
     case SET_VIZ:
       label = "visualizer";
@@ -1631,7 +1750,7 @@ static void draw_settings(void) {
       hint = auth_state() == AUTH_OK ? "press to sign out" : "press to sign in with your phone and play music from google drive";
       break;
     }
-    int  y   = LIST_TOP - 6 + shown++ * 68;
+    int  y   = LIST_TOP - 6 + (k - scroll) * 68;
     bool sel = i == g_set_sel;
     if (sel) grad(MARGIN - 14, y, 8, 62);
     text(font(sel ? REGULAR : LIGHT, 36), T()->text, MARGIN + 14, y, 560, label);
@@ -1669,6 +1788,11 @@ static void settings_activate(void) {
     else
       sync_start();
     break;
+  case SET_VOLUME:
+    break;
+  case SET_EQ:
+    g_eq_open = true;
+    break;
   case SET_VIZ:
     g_settings.visualizer = (g_settings.visualizer + 1) % VIZ_COUNT;
     settings_save();
@@ -1699,6 +1823,46 @@ static void settings_activate(void) {
     }
     break;
   }
+}
+
+/* --------------------------------------------------------------- equalizer */
+
+#define EQ_X 330
+#define EQ_STEP 150
+#define EQ_TOP 370
+#define EQ_BOTTOM 790
+
+static void draw_eq(void) {
+  static const char *const hz[EQ_BANDS] = {"31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"};
+  const int *db  = eq_gains();
+  int        mid = (EQ_TOP + EQ_BOTTOM) / 2;
+  draw_pivots();
+  grad(MARGIN - 14, LIST_TOP - 6, 8, 62);
+  text(font(REGULAR, 36), T()->text, MARGIN + 14, LIST_TOP - 6, 560, "equalizer");
+  text(font(REGULAR, 28), T()->a, 700, LIST_TOP - 2, W - MARGIN - 700, g_eq_presets[g_settings.eq_preset].name);
+
+  text_right(font(LIGHT, 20), T()->dim, EQ_X - 60, EQ_TOP - 14, "+12 dB");
+  text_right(font(LIGHT, 20), T()->dim, EQ_X - 60, mid - 14, "0");
+  text_right(font(LIGHT, 20), T()->dim, EQ_X - 60, EQ_BOTTOM - 14, "-12 dB");
+  fill(EQ_X - 40, mid, EQ_STEP * EQ_BANDS, 2, T()->panel);
+
+  for (int b = 0; b < EQ_BANDS; b++) {
+    bool      sel = b == g_eq_sel;
+    int       cx  = EQ_X + b * EQ_STEP + 35;
+    int       y   = mid - db[b] * (EQ_BOTTOM - EQ_TOP) / 24;
+    SDL_Color c   = mix(T()->a, T()->b, (float)b / (EQ_BANDS - 1));
+    char      val[16];
+    snprintf(val, sizeof val, db[b] > 0 ? "+%d" : "%d", db[b]);
+    fill(cx - 3, EQ_TOP, 6, EQ_BOTTOM - EQ_TOP, T()->panel);
+    if (db[b] > 0) fill(cx - 3, y, 6, mid - y, c);
+    if (db[b] < 0) fill(cx - 3, mid, 6, y - mid, c);
+    int half = sel ? 34 : 22;
+    fill(cx - half, y - (sel ? 9 : 6), half * 2, sel ? 18 : 12, sel ? T()->text : c);
+    TTF_Font *f = font(sel ? SEMI : LIGHT, 24);
+    text(f, sel ? T()->text : T()->dim, cx - text_width(f, val) / 2, EQ_TOP - 52, 0, val);
+    text(f, sel ? T()->text : T()->dim, cx - text_width(f, hz[b]) / 2, EQ_BOTTOM + 22, 0, hz[b]);
+  }
+  draw_playbar("Left / Right: band     Up / Down: level     Cross: next preset     Triangle: flat     Circle: back");
 }
 
 /* -------------------------------------------------- setup, sign-in, picker */
@@ -1897,7 +2061,7 @@ static double g_stick_owed;
 static Uint32 g_stick_full_since;
 
 static bool stick_busy(void) {
-  return fabsf(g_stick[0]) > 0.3f || fabsf(g_stick[1]) > 0.3f;
+  return fabsf(g_stick[0]) > 0.3f || fabsf(g_stick[1]) > 0.3f || fabsf(g_rstick) > 0.3f;
 }
 
 static void do_action(Action a);
@@ -1930,7 +2094,9 @@ static void stick_run(float dt) {
     top    = g_find_focus == 1 && vertical ? 60 : 7;
     builds = g_find_focus == 1 && vertical;
   } else if (scr == SCR_SETTINGS) {
-    top = vertical ? 6 : 0;
+    top = vertical ? 6 : g_set_sel == SET_VOLUME ? 10 : 0;
+  } else if (scr == SCR_EQ) {
+    top = vertical ? 12 : 6;
   }
   if (top <= 0) return;
 
@@ -2000,6 +2166,19 @@ static void do_action(Action a) {
 
   if (scr == SCR_SEARCH && search_action(a)) return;
 
+  if (scr == SCR_EQ) {
+    switch (a) {
+    case ACT_LEFT:    if (g_eq_sel > 0) g_eq_sel--; return;
+    case ACT_RIGHT:   if (g_eq_sel < EQ_BANDS - 1) g_eq_sel++; return;
+    case ACT_UP:      eq_nudge(g_eq_sel, 1); return;
+    case ACT_DOWN:    eq_nudge(g_eq_sel, -1); return;
+    case ACT_OK:      eq_preset(g_settings.eq_preset + 1); return;
+    case ACT_SHUFFLE: eq_preset(0); return; /* Triangle */
+    case ACT_BACK:    g_eq_open = false; return;
+    default: break;
+    }
+  }
+
   /* everywhere in the main screens */
   switch (a) {
   case ACT_PAUSE:      player_toggle_pause(); return;
@@ -2065,9 +2244,18 @@ static void do_action(Action a) {
     case ACT_DOWN:
       settings_step(1);
       break;
-    case ACT_OK:
-    case ACT_RIGHT: settings_activate(); break;
-    case ACT_BACK:  g_pivot = PIVOT_COLLECTION; break;
+    case ACT_LEFT:
+      if (g_set_sel == SET_VOLUME) volume_step(-5);
+      break;
+    case ACT_RIGHT:
+      if (g_set_sel == SET_VOLUME) {
+        volume_step(5);
+        break;
+      }
+      settings_activate();
+      break;
+    case ACT_OK:   settings_activate(); break;
+    case ACT_BACK: g_pivot = PIVOT_COLLECTION; break;
     default: break;
     }
   }
@@ -2161,6 +2349,8 @@ int main(int argc, char *argv[]) {
   srand((unsigned)time(NULL));
   http_init();
   player_init();
+  player_set_volume(g_settings.volume);
+  player_set_eq(eq_gains());
   art_init(g_ren);
 
   g_lib = lib_load();
@@ -2230,6 +2420,8 @@ int main(int argc, char *argv[]) {
       case SDL_KEYDOWN:
         if (ev.key.keysym.sym == SDLK_ESCAPE) running = false;
         if (current_screen() == SCR_SEARCH && g_find_focus == 0 && search_key(ev.key.keysym.sym)) break;
+        if (ev.key.keysym.sym == SDLK_MINUS) volume_step(-5);
+        if (ev.key.keysym.sym == SDLK_EQUALS) volume_step(5);
         do_action(key_action(ev.key.keysym.sym));
         break;
       case SDL_CONTROLLERBUTTONDOWN: {
@@ -2251,6 +2443,7 @@ int main(int argc, char *argv[]) {
         static bool down[2];
         if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) g_stick[0] = (float)ev.caxis.value / 32767.0f;
         if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) g_stick[1] = (float)ev.caxis.value / 32767.0f;
+        if (ev.caxis.axis == SDL_CONTROLLER_AXIS_RIGHTY) g_rstick = (float)ev.caxis.value / 32767.0f;
         int         which = ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 0
                             : ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT ? 1 : -1;
         if (which < 0) break;
@@ -2273,6 +2466,11 @@ int main(int argc, char *argv[]) {
       float         dt = (float)(t - stick_then) / 1000.0f;
       stick_then = t;
       stick_run(dt > 0.05f ? 0.05f : dt);
+      volume_run(dt > 0.05f ? 0.05f : dt);
+    }
+    if (g_save_at && SDL_GetTicks() >= g_save_at) {
+      g_save_at = 0;
+      settings_save();
     }
 
     /* React to background work. */
@@ -2331,7 +2529,9 @@ int main(int argc, char *argv[]) {
     case SCR_SEARCH:     draw_search(); break;
     case SCR_PLAYING:    draw_playing(); break;
     case SCR_SETTINGS:   draw_settings(); break;
+    case SCR_EQ:         draw_eq(); break;
     }
+    draw_volume();
 
     if (selftest) {
       /* one scripted button every 6 frames once things have settled, then a
@@ -2340,6 +2540,8 @@ int main(int argc, char *argv[]) {
         char c = script[script_pos++];
         if (c == 'J' || c == 'H' || c == 'Z') /* the left stick: right down, half down, let go */
           g_stick[1] = c == 'J' ? 1.0f : c == 'H' ? 0.6f : 0.0f;
+        else if (c == '+' || c == '-' || c == '=') /* the right stick: up, down, let go */
+          g_rstick = c == '+' ? -1.0f : c == '-' ? 1.0f : 0.0f;
         else if (islower((unsigned char)c) || isdigit((unsigned char)c) || c == '_')
           search_type(c == '_' ? ' ' : c); /* typed into the search box */
         else
@@ -2389,6 +2591,7 @@ int main(int argc, char *argv[]) {
   }
 
   log_msg("shutting down");
+  if (g_save_at) settings_save();
   auth_stop();
   picker_close();
   lyrics_shutdown();
