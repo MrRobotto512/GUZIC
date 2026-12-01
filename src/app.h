@@ -9,7 +9,7 @@
 #include "gx.h" /* drawing through the graphics chip; also brings in SDL */
 
 #define APP_NAME    "GuZic"
-#define APP_VERSION "0.7.3"
+#define APP_VERSION "0.8.0"
 
 /* ---------------------------------------------------------------- util.c */
 

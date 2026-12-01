@@ -47,8 +47,7 @@ static uint32_t  g_seed = 0xC0FFEE11u;
    instead of being filled in here. */
 static bool     g_gl;
 static unsigned g_gl_tex;
-#define GL_W 1920
-#define GL_H 1080
+static int GL_W = 1920, GL_H = 1080; /* the picture on the graphics chip; tests make it smaller */
 
 void milk_use_gl(bool on) {
   if (on && !g_gl) { /* a file named "milkprof" in the data folder: time each step */
@@ -166,9 +165,18 @@ static float rate_at(float per_frame_at_30, float fps) {
   return powf(powf(per_frame_at_30, 30.0f), 1.0f / fps);
 }
 
+static bool g_test_sound; /* for tests: a made-up beat instead of the player */
+
 static void sound_update(void) {
   static float re[1024], im[1024];
-  if (player_tap(re, 1024) == 1024)
+  if (g_test_sound) {
+    for (int i = 0; i < NSAMP; i++) {
+      float t    = (float)g_time + (float)i / 44100.0f;
+      float beat = 0.3f + 0.7f * expf(-6.0f * fmodf(t, 0.5f));
+      s_raw[i]   = beat * (26.0f * sinf(t * 691.0f) + 12.0f * sinf(t * 11750.0f) +
+                         8.0f * ((float)(rnd() & 255) / 127.5f - 1.0f));
+    }
+  } else if (player_tap(re, 1024) == 1024)
     for (int i = 0; i < NSAMP; i++) s_raw[i] = re[1024 - NSAMP + i] * 128.0f;
   else
     memset(s_raw, 0, sizeof s_raw);
@@ -369,12 +377,13 @@ static const uint8_t *load_image(const char *preset_dir, const char *name, int *
     }
     if (g_img[i].used < slot->used) slot = &g_img[i];
   }
-  char dirs[3][800], path[1100];
+  char dirs[4][800], path[1100];
   snprintf(dirs[0], sizeof dirs[0], "%s/textures", preset_dir ? preset_dir : ".");
   snprintf(dirs[1], sizeof dirs[1], "%s/../textures", preset_dir ? preset_dir : ".");
   data_path(dirs[2], sizeof dirs[2], "textures");
+  snprintf(dirs[3], sizeof dirs[3], "%s/textures", g_cfg.assets_dir);
   bool found = false;
-  for (int i = 0; i < 3 && !found; i++) found = find_image_file(dirs[i], name, path, sizeof path);
+  for (int i = 0; i < 4 && !found; i++) found = find_image_file(dirs[i], name, path, sizeof path);
   if (!found) return NULL;
   int      comp;
   size_t   len;
@@ -1427,8 +1436,7 @@ static void scan(void) {
   }
   free(slow);
   int files = g_count;
-  if (files < 3)
-    for (size_t i = 0; i < sizeof BUILTIN / sizeof BUILTIN[0]; i++) add_entry(BUILTIN[i][0], NULL, BUILTIN[i][1]);
+  for (size_t i = 0; i < sizeof BUILTIN / sizeof BUILTIN[0]; i++) add_entry(BUILTIN[i][0], NULL, BUILTIN[i][1]);
   log_msg("milk: %d preset files, %d presets in all", files, g_count);
 }
 
@@ -1659,20 +1667,92 @@ void milk_benchmark(int presets, int frames) {
   P.next_at  = g_time;
 }
 
-/* Developer aid: tries to load every preset in a folder, the way the app
-   would, and says in the log which do not. Returns how many did. */
-int milk_check_dir(const char *dir) {
-  DIR *d  = opendir(dir);
-  int  ok = 0, bad = 0;
+/* Developer aid: tries every preset in a folder and the folders inside it,
+   the way the app would. Each is loaded, run for a few seconds of made-up
+   sound, and the picture it ends on is measured, so presets that do not
+   load, that show nothing, or that are too slow can be told from the rest.
+   One line a preset goes to `out`:
+     verdict <tab> brightness <tab> spread <tab> movement <tab> ms a frame <tab> path
+   Returns how many loaded. */
+#ifndef DT_APP
+#include "glx.h"
+
+static int small_picture(unsigned char *px, int room) {
+  int w = 0, h = 0;
+  glBindTexture(GL_TEXTURE_2D, g_gl_tex);
+  glGenerateMipmap(GL_TEXTURE_2D);
+  int level = 0;
+  for (; level < 12; level++) { /* the first reduction that is small enough */
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &h);
+    if (w <= 64 && h <= 64) break;
+  }
+  if (w <= 0 || h <= 0 || w * h * 4 > room) return 0;
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, px);
+  return w * h;
+}
+
+static bool check_one(const char *path, FILE *out) {
+  fprintf(out, "BEGIN\t%s\n", path);
+  fflush(out);
+  if (!milk_load_named(path)) {
+    fprintf(out, "noload\t0\t0\t0\t0\t%s\n", path);
+    return false;
+  }
+  P.next_at = 1e18;
+  int    w, h;
+  Uint64 t0 = SDL_GetPerformanceCounter();
+  for (int f = 0; f < 45; f++) milk_render(0.5625f, &w, &h);
+  glFinish();
+  double ms = (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency() / 45;
+  static unsigned char a[64 * 64 * 4], b[64 * 64 * 4];
+  int n = small_picture(a, sizeof a);
+  for (int f = 0; f < 8; f++) milk_render(0.5625f, &w, &h);
+  small_picture(b, sizeof b);
+  double sum = 0, sq = 0, moved = 0;
+  for (int i = 0; i < n; i++) {
+    double l = 0.3 * b[i * 4] + 0.59 * b[i * 4 + 1] + 0.11 * b[i * 4 + 2];
+    sum += l, sq += l * l;
+    for (int k = 0; k < 3; k++) moved += abs(b[i * 4 + k] - a[i * 4 + k]) / 3.0;
+  }
+  double mean = n ? sum / n : 0, sd = n ? sqrt(fabs(sq / n - mean * mean)) : 0;
+  moved = n ? moved / n : 0;
+  const char *verdict = mean < 3 ? "dark" : mean > 249 ? "white" : sd < 1.5 ? "flat" : "ok";
+  fprintf(out, "%s\t%.1f\t%.1f\t%.2f\t%.2f\t%s\n", verdict, mean, sd, moved, ms, path);
+  return true;
+}
+
+static void check_dir(const char *dir, FILE *out, int *ok, int *bad) {
+  DIR *d = opendir(dir);
   for (struct dirent *e; d && (e = readdir(d));) {
-    size_t len = strlen(e->d_name);
-    if (len < 6 || strcasecmp(e->d_name + len - 5, ".milk")) continue;
-    char path[1100];
+    if (e->d_name[0] == '.') continue;
+    char path[1400];
     snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-    if (milk_load_named(path)) ok++;
-    else bad++;
+    size_t len = strlen(e->d_name);
+    if (len > 5 && !strcasecmp(e->d_name + len - 5, ".milk")) {
+      if (check_one(path, out)) ++*ok;
+      else ++*bad;
+    } else if (!strchr(e->d_name, '.')) {
+      check_dir(path, out, ok, bad);
+    }
   }
   if (d) closedir(d);
+}
+
+int milk_check_dir(const char *dir) {
+  int   ok = 0, bad = 0;
+  FILE *out = getenv("GUZIC_MILKCHECK_OUT") ? fopen(getenv("GUZIC_MILKCHECK_OUT"), "w") : NULL;
+  g_test_sound = true, g_keep = true, g_fixed_dt = 1.0 / 20;
+  GL_W = 320, GL_H = 180;
+  check_dir(dir, out ? out : stdout, &ok, &bad);
+  if (out) fclose(out);
   log_msg("milk check: %d load, %d do not", ok, bad);
   return ok;
 }
+#else
+int milk_check_dir(const char *dir) {
+  (void)dir;
+  return 0;
+}
+#endif

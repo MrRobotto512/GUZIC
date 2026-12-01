@@ -107,7 +107,11 @@ $(APP_OUT)/eboot.bin: $(OUT)/pie.elf app/sce_sys/param.json app/sce_sys/icon0.pn
 	sed 's/PPSA84851/$(APP_ID)/g' app/sce_sys/param.json > $(APP_OUT)/sce_sys/param.json
 	cp app/sce_sys/icon0.png app/sce_sys/pic0.png app/sce_sys/pic1.png $(APP_OUT)/sce_sys/
 	cp assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem assets/earth.jpg $(APP_OUT)/assets/
+	cp -r assets/presets assets/textures $(APP_OUT)/assets/
 
+# Uploads the program and its small files. The bundled MilkDrop presets
+# (assets/presets, assets/textures) are thousands of files: copy those folders
+# over once with an FTP program, or install from the .zip.
 deploy: all
 	cd $(APP_OUT) && for f in eboot.bin sce_module/libc.prx sce_sys/param.json sce_sys/icon0.png sce_sys/pic0.png sce_sys/pic1.png \
 	    assets/NotoSans-Light.ttf assets/NotoSans-Regular.ttf assets/NotoSans-SemiBold.ttf assets/cacert.pem assets/earth.jpg; do \

@@ -85,16 +85,23 @@ file can also run the shaders itself, on the processor, a batch of pixels at
 a time; `tools/milktest.c` uses that, and it is how the engine was first
 built. Presets whose shader is not in the preset file cannot be shown.
 
-Put presets in `presets/` inside the app's data folder
+GuZic comes with 8,346 presets, in `assets/presets`: those of the 9,795 in
+the "Cream of the Crop" collection (curated by ISOSCELES, published by
+[projectM](https://github.com/projectM-visualizer/presets-cream-of-the-crop))
+that load in GuZic and draw a proper picture, plus three small ones of its
+own. `assets/presets/README.md` says where they come from and on what terms;
+they are not under GuZic's licence, and an author who wants a preset removed
+only has to ask.
+
+To add your own, put `.milk` files in `presets/` inside the app's data folder
 (`/data/homebrew/GuZic/data/presets/` on the console) and any images they use
-in `textures/` beside it. With no preset files there, three small presets
-built into GuZic are shown. R3 skips to another preset; otherwise they change
+in `textures/` beside it. R3 skips to another preset; otherwise they change
 every half minute or so, or on a strong beat. L3 keeps the current one until
 L3 is pressed again.
 
-No presets are included in this repository. The ones that come with
-[MilkDrop3](https://github.com/milkdrop2077/MilkDrop3) are free for personal
-use only, so they are for you to copy to your own console.
+The presets that come with [MilkDrop3](https://github.com/milkdrop2077/MilkDrop3)
+are free for personal use only, so they are not included; copy them to your
+own console if you want them.
 
 A preset that takes too long per frame on the console is noted in
 `milk-slow.txt` in the data folder and not picked again; delete that file to
@@ -215,8 +222,9 @@ Homebrew Launcher (`homebrew.js`).
    the name `eboot.bin` (which the app's own updater uses).
 
 Consoles see the new version in settings under "software update". The update
-replaces the program only; new fonts or other files in `assets/`, and changes
-to `param.json`, still need a `make -f Makefile.app deploy`.
+replaces the program only; new fonts, presets or other files in `assets/`,
+and changes to `param.json`, come with the `.zip` (a store update, or copying
+the folder again).
 
 ## Licence
 
@@ -231,6 +239,9 @@ domain / MIT), cJSON (MIT) and Nayuki's QR Code generator (MIT). `assets/`
 holds Noto Sans (SIL Open Font License), the curl project's CA certificate
 bundle, and `earth.jpg`, NASA's Blue Marble picture of the Earth (public
 domain). `app/start.c` and `app/heap.c` are adapted from the FLEX PS5 client.
+
+The MilkDrop presets in `assets/presets` and the images in `assets/textures`
+are the work of their many authors; see `assets/presets/README.md`.
 
 `src/milk.c` was written for GuZic by following the rendering steps and
 arithmetic of MilkDrop 2 (Copyright 2005-2013 Nullsoft, Inc.) as carried in
