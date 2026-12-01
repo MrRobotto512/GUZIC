@@ -109,16 +109,21 @@ logs in that folder too.
 | Button | Action |
 |---|---|
 | D-pad | Move; left and right change column |
+| Left stick | Move through a list; push further, or hold it over, to go faster |
 | Cross | Play the artist, album or song |
 | Circle | Back |
 | Square | Pause / resume |
 | Triangle | Shuffle everything |
-| L1 / R1 | Switch section: collection, now playing, settings |
+| L1 / R1 | Switch section: collection, search, now playing, settings |
 | L2 / R2 | Previous / next track |
 | Options | Settings |
 | Touchpad | Next visualizer |
 | R3 | Next preset (warp and milkdrop) |
-| L3 | Keep the current milkdrop preset, or let them change again |
+| L3 | On now playing: keep the current milkdrop preset, or let them change again. Elsewhere: search |
+
+In search, pick letters with the D-pad or left stick and Cross; Square deletes
+a letter and Triangle adds a space. Results appear as you type: move right to
+reach them, then Cross plays one and Triangle shows it in the collection.
 
 On the now playing screen, left and right seek 10 seconds, up and down change
 the visualizer, and Cross switches it between framed and full screen. In the folder picker, Triangle chooses the folder.

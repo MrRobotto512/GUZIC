@@ -54,10 +54,10 @@ static TTF_Font *font(int weight, int size) {
   static struct {
     int       weight, size;
     TTF_Font *f;
-  } cache[24];
+  } cache[48];
   static const char *const files[] = {"NotoSans-Light.ttf", "NotoSans-Regular.ttf",
                                       "NotoSans-SemiBold.ttf"};
-  for (int i = 0; i < 24; i++) {
+  for (int i = 0; i < 48; i++) {
     if (cache[i].size && cache[i].weight == weight && cache[i].size == size) return cache[i].f;
     if (!cache[i].size) {
       char path[700];
@@ -270,6 +270,8 @@ static void clamp_selection(void) {
   if (g_song_sel >= g_song_scroll + SONG_ROWS) g_song_scroll = g_song_sel - SONG_ROWS + 1;
 }
 
+static void search_run(void);
+
 /* Rebuilds the artist/album index from the tracks that are on this device,
    keeping the selection on the same artist and album where they still exist. */
 static void build_index(void) {
@@ -288,6 +290,7 @@ static void build_index(void) {
   g_order_count = g_artist_count = g_album_count = 0;
   if (!g_lib || g_lib->count == 0) {
     clamp_selection();
+    search_run();
     return;
   }
 
@@ -332,6 +335,7 @@ static void build_index(void) {
       if (!strcmp(g_albums[first + i].key, keep_album)) g_album_sel = i;
   }
   clamp_selection();
+  search_run(); /* what was found points into the index just rebuilt */
 }
 
 /* ---------------------------------------------------------------- playback */
@@ -375,8 +379,8 @@ static void play_tracks(const int *tracks, int count, int start, bool shuffle) {
 
 /* ---------------------------------------------------------------- app flow */
 
-typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_COLLECTION, SCR_PLAYING, SCR_SETTINGS } Screen;
-enum { PIVOT_COLLECTION, PIVOT_PLAYING, PIVOT_SETTINGS, PIVOT_COUNT };
+typedef enum { SCR_SETUP, SCR_SIGNIN, SCR_PICK, SCR_COLLECTION, SCR_SEARCH, SCR_PLAYING, SCR_SETTINGS } Screen;
+enum { PIVOT_COLLECTION, PIVOT_SEARCH, PIVOT_PLAYING, PIVOT_SETTINGS, PIVOT_COUNT };
 
 static bool g_configured;
 static bool g_picking;
@@ -393,7 +397,8 @@ static Screen current_screen(void) {
     if (auth_state() != AUTH_OK) return SCR_SIGNIN;
   }
   if (!source_ready()) return SCR_PICK;
-  return g_pivot == PIVOT_PLAYING ? SCR_PLAYING : g_pivot == PIVOT_SETTINGS ? SCR_SETTINGS : SCR_COLLECTION;
+  return g_pivot == PIVOT_PLAYING ? SCR_PLAYING : g_pivot == PIVOT_SETTINGS ? SCR_SETTINGS
+         : g_pivot == PIVOT_SEARCH ? SCR_SEARCH : SCR_COLLECTION;
 }
 
 static void open_picker(bool local) {
@@ -515,7 +520,7 @@ static void draw_wordmark(void) {
 
 /* The Zune-style row of big lowercase section names. */
 static void draw_pivots(void) {
-  static const char *const names[] = {"collection", "now playing", "settings"};
+  static const char *const names[] = {"collection", "search", "now playing", "settings"};
   char status[300];
   sync_summary(status, sizeof status);
   draw_wordmark();
@@ -573,6 +578,9 @@ static void row_highlight(int x, int y, int w, int h, bool focused) {
 #define CELL_H 280
 #define SONG_X 1290
 #define SONG_W (W - MARGIN - SONG_X)
+
+static float  g_scroll_rate;    /* rows a second the left stick is asking for */
+static Uint32 g_scroll_fast_at; /* when it last asked for a lot */
 
 static void column_title(int x, const char *label, int count, bool focused) {
   char s[64];
@@ -640,8 +648,24 @@ static void draw_collection(void) {
     text(font(sel ? REGULAR : LIGHT, 26), c, SONG_X + 52, y + 3, SONG_W - 60, t->title);
   }
 
-  draw_playbar("Cross: play     Square: pause     Triangle: shuffle all     L2 / R2: previous / next"
-               "     L1 / R1: sections");
+  /* While a long list flies past, the letter it has reached. */
+  if (g_col < 2 && SDL_GetTicks() - g_scroll_fast_at < 500 && g_scroll_fast_at) {
+    const char *name = g_col == 0 ? (g_artist_sel > 0 ? g_artists[g_artist_sel - 1].name : "")
+                       : al ? (g_artist_sel > 0 ? al->name : al->artist) : "";
+    char letter[8] = "";
+    int  n = name[0] ? 1 : 0;
+    while (n && (name[n] & 0xC0) == 0x80 && n < 4) n++;
+    memcpy(letter, name, (size_t)n);
+    if (n == 1) letter[0] = (char)toupper((unsigned char)letter[0]);
+    if (n) {
+      TTF_Font *f = font(LIGHT, 190);
+      grad((W - 300) / 2, 400, 300, 300);
+      text(f, T()->bg, (W - text_width(f, letter)) / 2, 420, 0, letter);
+    }
+  }
+
+  draw_playbar("Cross: play     Triangle: shuffle all     L2 / R2: previous / next     L3: search"
+               "     Left stick: fast scroll     L1 / R1: sections");
 }
 
 static void collection_move(int dx, int dy) {
@@ -697,6 +721,290 @@ static void collection_play(void) {
   }
   AlbumRow *al = current_album();
   if (al) play_tracks(al->tracks, al->count, g_col == 2 ? g_song_sel : 0, false);
+}
+
+/* ------------------------------------------------------------------ search */
+
+enum { FIND_ARTIST, FIND_ALBUM, FIND_SONG };
+typedef struct {
+  int kind, index; /* an artist in g_artists, an album in g_albums, or a song's place in g_order */
+} Found;
+
+#define FIND_MAX 4000
+#define FIND_ROWS 13
+#define KEY_COLS 6
+#define KEY_CHARS 36 /* then three wide keys: space, delete, clear */
+
+static const char g_keys[KEY_CHARS + 1] = "abcdefghijklmnopqrstuvwxyz1234567890";
+static char       g_query[48];
+static Found     *g_found;
+static int        g_found_count;
+static int        g_find_focus; /* 0 the keyboard, 1 the results */
+static int        g_key_sel, g_find_sel, g_find_scroll;
+
+/* A name as the search sees it: lower case, accents and apostrophes gone,
+   other punctuation turned into spaces. */
+static void fold(char *out, size_t n, const char *s) {
+  static const char plain[] = /* U+00C0 to U+00FF */
+      "aaaaaaaceeeeiiiidnooooo*ouuuuypsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+  size_t o = 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p && o + 2 < n; p++) {
+    if (*p == 0xC3 && p[1] >= 0x80 && p[1] <= 0xBF) {
+      char c = plain[*++p - 0x80];
+      out[o++] = isalpha((unsigned char)c) ? c : ' ';
+    } else if (*p == 0xE2 && p[1] == 0x80 && (p[2] == 0x98 || p[2] == 0x99)) {
+      p += 2; /* a curly apostrophe */
+    } else if (*p == '\'' || *p == '.') {
+      /* "don't" is found by "dont", "R.E.M." by "rem" */
+    } else if (*p < 0x80) {
+      out[o++] = isalnum(*p) ? (char)tolower(*p) : ' ';
+    } else {
+      out[o++] = (char)*p;
+    }
+  }
+  out[o] = 0;
+}
+
+/* How well a name answers the search: 0 it starts with the first word, 1 one
+   of its words does, 2 the words are in there somewhere, -1 they are not.
+   Every word has to be in `all` (the name and what it belongs to). */
+static int find_score(const char *name, const char *all, char words[][48], int count) {
+  for (int i = 0; i < count; i++)
+    if (!strstr(all, words[i])) return -1;
+  const char *at = strstr(name, words[0]);
+  if (at == name) return 0;
+  for (; at; at = strstr(at + 1, words[0]))
+    if (at[-1] == ' ') return 1;
+  return 2;
+}
+
+static void search_run(void) {
+  g_found_count = 0;
+  char words[8][48], copy[48];
+  int  count = 0;
+  snprintf(copy, sizeof copy, "%s", g_query);
+  for (char *w = strtok(copy, " "); w && count < 8; w = strtok(NULL, " "))
+    snprintf(words[count++], sizeof words[0], "%s", w);
+
+  if (count && g_order_count) {
+    if (!g_found) g_found = malloc(FIND_MAX * sizeof(Found));
+    signed char *score = malloc((size_t)g_order_count + 1);
+    const int    sizes[3] = {g_artist_count, g_album_count, g_order_count};
+    char         name[400], all[1200];
+    for (int kind = 0; kind < 3; kind++) {
+      for (int i = 0; i < sizes[kind]; i++) {
+        const char *also[2] = {NULL, NULL};
+        if (kind == FIND_ARTIST) {
+          fold(name, sizeof name, g_artists[i].name);
+        } else if (kind == FIND_ALBUM) {
+          fold(name, sizeof name, g_albums[i].name);
+          also[0] = g_albums[i].artist;
+        } else {
+          const Track *t = &g_lib->tracks[g_order[i]];
+          fold(name, sizeof name, t->title);
+          also[0] = t->artist, also[1] = t->album;
+        }
+        size_t used = strlen(name);
+        memcpy(all, name, used + 1);
+        for (int k = 0; k < 2 && also[k]; k++) {
+          all[used++] = ' ';
+          fold(all + used, 400, also[k]);
+          used += strlen(all + used);
+        }
+        score[i] = (signed char)find_score(name, all, words, count);
+      }
+      /* the closest answers of each kind first */
+      for (int want = 0; want < 3; want++)
+        for (int i = 0; i < sizes[kind] && g_found_count < FIND_MAX; i++)
+          if (score[i] == want) g_found[g_found_count++] = (Found){kind, i};
+    }
+    free(score);
+  }
+
+  if (g_find_sel >= g_found_count) g_find_sel = g_found_count - 1;
+  if (g_find_sel < 0) g_find_sel = 0;
+  if (g_find_scroll > g_find_sel) g_find_scroll = g_find_sel;
+  if (g_found_count == 0) g_find_focus = 0;
+}
+
+/* A character to add, 8 to rub the last one out, 0 to clear. */
+static void search_type(int c) {
+  size_t n = strlen(g_query);
+  if (c == 0)
+    g_query[0] = 0;
+  else if (c == 8) {
+    if (n) g_query[n - 1] = 0;
+  } else if (n + 1 < sizeof g_query && !(c == ' ' && (n == 0 || g_query[n - 1] == ' '))) {
+    g_query[n]     = (char)c;
+    g_query[n + 1] = 0;
+  }
+  g_find_sel = g_find_scroll = 0;
+  search_run();
+}
+
+static int album_of(int place) { /* the album holding this place in g_order */
+  for (int i = 0; i < g_album_count; i++) {
+    int first = (int)(g_albums[i].tracks - g_order);
+    if (place >= first && place < first + g_albums[i].count) return i;
+  }
+  return 0;
+}
+
+static int artist_of(int album) {
+  for (int i = 0; i < g_artist_count; i++)
+    if (album >= g_artists[i].first && album < g_artists[i].first + g_artists[i].count) return i;
+  return 0;
+}
+
+static void search_play(void) {
+  if (g_find_sel >= g_found_count) return;
+  Found f = g_found[g_find_sel];
+  if (f.kind == FIND_ARTIST) {
+    ArtistRow *ar = &g_artists[f.index];
+    int        n  = 0;
+    for (int i = 0; i < ar->count; i++) n += g_albums[ar->first + i].count;
+    play_tracks(g_albums[ar->first].tracks, n, 0, false);
+  } else if (f.kind == FIND_ALBUM) {
+    play_tracks(g_albums[f.index].tracks, g_albums[f.index].count, 0, false);
+  } else { /* the song, and then the rest of its album */
+    AlbumRow *al = &g_albums[album_of(f.index)];
+    play_tracks(al->tracks, al->count, f.index - (int)(al->tracks - g_order), false);
+  }
+}
+
+static void search_move(int dx, int dy) {
+  if (g_find_focus == 1) {
+    if (dx < 0) g_find_focus = 0;
+    g_find_sel += dy;
+    if (g_find_sel >= g_found_count) g_find_sel = g_found_count - 1;
+    if (g_find_sel < 0) g_find_sel = 0;
+    if (g_find_sel < g_find_scroll) g_find_scroll = g_find_sel;
+    if (g_find_sel >= g_find_scroll + FIND_ROWS) g_find_scroll = g_find_sel - FIND_ROWS + 1;
+    return;
+  }
+  bool to_results = false;
+  if (g_key_sel < KEY_CHARS) {
+    int row = g_key_sel / KEY_COLS, col = g_key_sel % KEY_COLS;
+    if (dy < 0 && row > 0) g_key_sel -= KEY_COLS;
+    if (dy > 0) g_key_sel = row < KEY_CHARS / KEY_COLS - 1 ? g_key_sel + KEY_COLS : KEY_CHARS + col / 2;
+    if (dx < 0 && col > 0) g_key_sel--;
+    if (dx > 0) {
+      if (col < KEY_COLS - 1)
+        g_key_sel++;
+      else
+        to_results = true;
+    }
+  } else {
+    int k = g_key_sel - KEY_CHARS;
+    if (dy < 0) g_key_sel = KEY_CHARS - KEY_COLS + k * 2;
+    if (dx < 0 && k > 0) g_key_sel--;
+    if (dx > 0) {
+      if (k < 2)
+        g_key_sel++;
+      else
+        to_results = true;
+    }
+  }
+  if (to_results && g_found_count > 0) g_find_focus = 1;
+}
+
+static void search_press(void) {
+  if (g_key_sel < KEY_CHARS)
+    search_type(g_keys[g_key_sel]);
+  else
+    search_type(g_key_sel == KEY_CHARS ? ' ' : g_key_sel == KEY_CHARS + 1 ? 8 : 0);
+}
+
+/* A typed key on a real keyboard; false when it is not one for the search box. */
+static bool search_key(SDL_Keycode k) {
+  if (k == SDLK_BACKSPACE)
+    search_type(8);
+  else if (k == SDLK_SPACE || (k >= SDLK_a && k <= SDLK_z) || (k >= SDLK_0 && k <= SDLK_9))
+    search_type((int)k);
+  else
+    return false;
+  return true;
+}
+
+#define KEY_X MARGIN
+#define KEY_Y (LIST_TOP + 20)
+#define KEY_W 76
+#define KEY_H 68
+#define FIND_X 640
+#define FIND_W (W - MARGIN - FIND_X)
+
+static void draw_search(void) {
+  draw_pivots();
+
+  /* what has been typed */
+  TTF_Font   *qf    = font(LIGHT, 40);
+  const int   box_w = KEY_COLS * KEY_W - 8;
+  const char *shown = g_query;
+  while (*shown && text_width(qf, shown) > box_w - 16) shown++;
+  int tw = 0;
+  if (g_query[0])
+    tw = text(qf, T()->text, KEY_X, LIST_TOP - 62, 0, shown);
+  else
+    text(font(LIGHT, 30), T()->dim, KEY_X + 12, LIST_TOP - 52, 0, "search your music");
+  if (g_find_focus == 0 && SDL_GetTicks() / 500 % 2 == 0) fill(KEY_X + tw + 3, LIST_TOP - 52, 3, 40, T()->a);
+  grad(KEY_X, LIST_TOP, box_w, 3);
+
+  /* the keyboard */
+  static const char *const wide[3] = {"space", "delete", "clear"};
+  for (int i = 0; i < KEY_CHARS + 3; i++) {
+    bool big = i >= KEY_CHARS;
+    int  col = big ? (i - KEY_CHARS) * 2 : i % KEY_COLS, row = big ? KEY_CHARS / KEY_COLS : i / KEY_COLS;
+    int  x = KEY_X + col * KEY_W, y = KEY_Y + row * KEY_H, w = (big ? 2 : 1) * KEY_W - 8, h = KEY_H - 8;
+    bool sel = i == g_key_sel;
+    if (sel && g_find_focus == 0)
+      grad(x, y, w, h);
+    else
+      fill(x, y, w, h, sel ? mix(T()->panel, T()->dim, 0.35f) : T()->panel);
+    char one[2] = {big ? 0 : g_keys[i], 0};
+    const char *label = big ? wide[i - KEY_CHARS] : one;
+    TTF_Font   *f = font(big ? REGULAR : LIGHT, big ? 24 : 32);
+    text(f, sel && g_find_focus == 0 ? T()->bg : T()->text, x + (w - text_width(f, label)) / 2,
+         y + (big ? 11 : 5), 0, label);
+  }
+
+  /* the results */
+  column_title(FIND_X, "RESULTS", g_found_count, g_find_focus == 1);
+  if (!g_query[0])
+    text(font(LIGHT, 36), T()->dim, FIND_X, LIST_TOP + 8, 0, "type part of an artist, album or song name");
+  else if (g_found_count == 0)
+    text(font(LIGHT, 36), T()->dim, FIND_X, LIST_TOP + 8, 0, "nothing in your library matches");
+  for (int row = 0; row < FIND_ROWS; row++) {
+    int i = g_find_scroll + row;
+    if (i >= g_found_count) break;
+    Found        f   = g_found[i];
+    int          y   = LIST_TOP + row * 48;
+    bool         sel = i == g_find_sel, lit = sel && g_find_focus == 1;
+    AlbumRow    *al  = &g_albums[f.kind == FIND_ARTIST ? g_artists[f.index].first
+                                 : f.kind == FIND_ALBUM ? f.index : album_of(f.index)];
+    const char  *name, *kind;
+    char         detail[400];
+    if (f.kind == FIND_ARTIST) {
+      name = g_artists[f.index].name, kind = "artist";
+      snprintf(detail, sizeof detail, "%d album%s", g_artists[f.index].count, g_artists[f.index].count == 1 ? "" : "s");
+    } else if (f.kind == FIND_ALBUM) {
+      name = al->name, kind = "album";
+      snprintf(detail, sizeof detail, "%s", al->artist);
+    } else {
+      name = g_lib->tracks[g_order[f.index]].title, kind = "song";
+      snprintf(detail, sizeof detail, "%s  \xC2\xB7  %s", al->artist, al->name);
+    }
+    if (sel) row_highlight(FIND_X - 14, y, FIND_W + 14, 44, g_find_focus == 1);
+    draw_art(al->key, g_lib->tracks[al->tracks[0]].path, NULL, FIND_X, y + 2, 40);
+    text(font(sel ? REGULAR : LIGHT, 26), lit ? T()->bg : T()->text, FIND_X + 56, y + 3, 560, name);
+    text(font(REGULAR, 20), lit ? T()->bg : T()->a, FIND_X + 640, y + 9, 70, kind);
+    text(font(LIGHT, 24), lit ? T()->bg : T()->dim, FIND_X + 720, y + 5, FIND_W - 730, detail);
+  }
+
+  draw_playbar(g_find_focus == 0
+                   ? "Cross: type     Square: delete     Triangle: space     Right: results     Circle: back"
+                     "     L1 / R1: sections"
+                   : "Cross: play     Triangle: show in collection     Left stick: fast scroll     Circle: keyboard"
+                     "     L1 / R1: sections");
 }
 
 /* ------------------------------------------------------------- now playing */
@@ -1489,6 +1797,114 @@ static Action button_action(Uint8 b) {
   }
 }
 
+/* Leaves the search for the collection, with the found thing selected there. */
+static void search_show(void) {
+  if (g_find_sel >= g_found_count) return;
+  Found f      = g_found[g_find_sel];
+  int   album  = f.kind == FIND_ARTIST ? g_artists[f.index].first : f.kind == FIND_ALBUM ? f.index : album_of(f.index);
+  int   artist = f.kind == FIND_ARTIST ? f.index : artist_of(album);
+  g_artist_sel    = artist + 1;
+  g_artist_scroll = artist > 3 ? artist - 3 : 0;
+  g_album_sel     = album - g_artists[artist].first;
+  g_album_scroll  = 0;
+  g_song_sel      = f.kind == FIND_SONG ? f.index - (int)(g_albums[album].tracks - g_order) : 0;
+  g_song_scroll   = 0;
+  g_col           = f.kind;
+  clamp_selection();
+  g_pivot = PIVOT_COLLECTION;
+}
+
+/* Buttons that mean something else on the search screen; false for the rest. */
+static bool search_action(Action a) {
+  switch (a) {
+  case ACT_UP:    search_move(0, -1); return true;
+  case ACT_DOWN:  search_move(0, 1); return true;
+  case ACT_LEFT:  search_move(-1, 0); return true;
+  case ACT_RIGHT: search_move(1, 0); return true;
+  default: break;
+  }
+  if (g_find_focus == 0) {
+    switch (a) {
+    case ACT_OK:      search_press(); return true;
+    case ACT_PAUSE:   search_type(8); return true;   /* Square */
+    case ACT_SHUFFLE: search_type(' '); return true; /* Triangle */
+    case ACT_BACK:    g_pivot = PIVOT_COLLECTION; return true;
+    default:          return false;
+    }
+  }
+  switch (a) {
+  case ACT_OK:      search_play(); return true;
+  case ACT_SHUFFLE: search_show(); return true; /* Triangle */
+  case ACT_BACK:    g_find_focus = 0; return true;
+  default:          return false;
+  }
+}
+
+/* The left stick. A list runs faster the further the stick is pushed, and
+   faster again while it is held all the way over. */
+static float  g_stick[2]; /* x and y, -1 to 1 */
+static int    g_stick_dir;
+static double g_stick_owed;
+static Uint32 g_stick_full_since;
+
+static bool stick_busy(void) {
+  return fabsf(g_stick[0]) > 0.3f || fabsf(g_stick[1]) > 0.3f;
+}
+
+static void do_action(Action a);
+
+static void stick_run(float dt) {
+  float  x = g_stick[0], y = g_stick[1];
+  bool   vertical = fabsf(y) >= fabsf(x);
+  float  v = vertical ? y : x, push = (fabsf(v) - 0.3f) / 0.7f;
+  int    dir = push <= 0 ? 0 : vertical ? (v > 0 ? 2 : 1) : (v > 0 ? 4 : 3);
+  Uint32 now = SDL_GetTicks();
+  if (dir != g_stick_dir) { /* the first step comes at once */
+    g_stick_dir        = dir;
+    g_stick_owed       = 1;
+    g_stick_full_since = 0;
+  }
+  g_scroll_rate = 0;
+  if (!dir) return;
+  if (push > 1) push = 1;
+
+  Screen scr = current_screen();
+  float  top = 0; /* steps a second with the stick right over */
+  bool   builds = false;
+  if (scr == SCR_COLLECTION) {
+    top    = !vertical ? 4 : g_col == 1 ? 20 : 60;
+    builds = vertical && g_col != 1;
+  } else if (scr == SCR_PICK) {
+    top    = vertical ? 60 : 4;
+    builds = vertical;
+  } else if (scr == SCR_SEARCH) {
+    top    = g_find_focus == 1 && vertical ? 60 : 7;
+    builds = g_find_focus == 1 && vertical;
+  } else if (scr == SCR_SETTINGS) {
+    top = vertical ? 6 : 0;
+  }
+  if (top <= 0) return;
+
+  float rate = 2.5f + (top - 2.5f) * push * push;
+  if (builds && push > 0.85f) {
+    if (!g_stick_full_since) g_stick_full_since = now;
+    float held = (float)(now - g_stick_full_since) / 1000.0f - 1.0f;
+    rate *= 1.0f + (held < 0 ? 0 : held > 3 ? 3 : held); /* up to four times as fast */
+  } else {
+    g_stick_full_since = 0;
+  }
+  if (vertical) g_scroll_rate = rate;
+  if (rate > 14) g_scroll_fast_at = now;
+
+  static const Action acts[5] = {ACT_NONE, ACT_UP, ACT_DOWN, ACT_LEFT, ACT_RIGHT};
+  g_stick_owed += rate * dt;
+  for (int steps = 0; g_stick_owed >= 1 && steps < 16; steps++) {
+    g_stick_owed -= 1;
+    do_action(acts[dir]);
+  }
+  if (g_stick_owed > 1) g_stick_owed = 1;
+}
+
 static void cycle_viz(int delta) {
   g_settings.visualizer = (g_settings.visualizer + delta + VIZ_COUNT) % VIZ_COUNT;
   settings_save();
@@ -1533,6 +1949,8 @@ static void do_action(Action a) {
     return;
   }
 
+  if (scr == SCR_SEARCH && search_action(a)) return;
+
   /* everywhere in the main screens */
   switch (a) {
   case ACT_PAUSE:      player_toggle_pause(); return;
@@ -1543,8 +1961,13 @@ static void do_action(Action a) {
   case ACT_PIVOT_NEXT: g_pivot = (g_pivot + 1) % PIVOT_COUNT; return;
   case ACT_OPTIONS:    g_pivot = g_pivot == PIVOT_SETTINGS ? PIVOT_COLLECTION : PIVOT_SETTINGS; return;
   case ACT_VIZ:        cycle_viz(1); return;
-  case ACT_KEEP: /* L3: stay on this MilkDrop preset, or let them change again */
-    if (g_settings.visualizer == VIZ_MILK) milk_keep(-1);
+  case ACT_KEEP: /* L3: on now playing, stay on this MilkDrop preset; elsewhere, search */
+    if (scr == SCR_PLAYING) {
+      if (g_settings.visualizer == VIZ_MILK) milk_keep(-1);
+    } else {
+      g_pivot      = PIVOT_SEARCH;
+      g_find_focus = 0;
+    }
     return;
   case ACT_PRESET:
     if (g_settings.visualizer == VIZ_MILK) milk_next_preset();
@@ -1745,7 +2168,8 @@ int main(int argc, char *argv[]) {
     Uint64    frame_start = SDL_GetPerformanceCounter();
     SDL_Event ev;
     /* while a visualizer runs, frames follow one another without waiting */
-    bool have = lively ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, 50);
+    bool quick = lively || stick_busy();
+    bool have  = quick ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, 50);
     while (have) {
       switch (ev.type) {
       case SDL_QUIT:
@@ -1756,10 +2180,13 @@ int main(int argc, char *argv[]) {
         break;
       case SDL_KEYDOWN:
         if (ev.key.keysym.sym == SDLK_ESCAPE) running = false;
+        if (current_screen() == SCR_SEARCH && g_find_focus == 0 && search_key(ev.key.keysym.sym)) break;
         do_action(key_action(ev.key.keysym.sym));
         break;
       case SDL_CONTROLLERBUTTONDOWN: {
         Action a = button_action(ev.cbutton.button);
+        /* pushing the stick hard can click it by accident */
+        if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK && stick_busy()) break;
         do_action(a);
         if (a == ACT_UP || a == ACT_DOWN || a == ACT_LEFT || a == ACT_RIGHT) {
           held      = a;
@@ -1773,6 +2200,8 @@ int main(int argc, char *argv[]) {
       case SDL_CONTROLLERAXISMOTION: {
         /* Triggers arrive as axes: L2 / R2 are previous / next track. */
         static bool down[2];
+        if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) g_stick[0] = (float)ev.caxis.value / 32767.0f;
+        if (ev.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) g_stick[1] = (float)ev.caxis.value / 32767.0f;
         int         which = ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 0
                             : ev.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT ? 1 : -1;
         if (which < 0) break;
@@ -1788,6 +2217,13 @@ int main(int argc, char *argv[]) {
     if (held != ACT_NONE && SDL_GetTicks() >= held_next) {
       do_action(held);
       held_next = SDL_GetTicks() + 80;
+    }
+    {
+      static Uint32 stick_then;
+      Uint32        t  = SDL_GetTicks();
+      float         dt = (float)(t - stick_then) / 1000.0f;
+      stick_then = t;
+      stick_run(dt > 0.05f ? 0.05f : dt);
     }
 
     /* React to background work. */
@@ -1839,6 +2275,7 @@ int main(int argc, char *argv[]) {
     case SCR_SIGNIN:     draw_signin(); break;
     case SCR_PICK:       draw_pick(); break;
     case SCR_COLLECTION: draw_collection(); break;
+    case SCR_SEARCH:     draw_search(); break;
     case SCR_PLAYING:    draw_playing(); break;
     case SCR_SETTINGS:   draw_settings(); break;
     }
@@ -1846,8 +2283,15 @@ int main(int argc, char *argv[]) {
     if (selftest) {
       /* one scripted button every 6 frames once things have settled, then a
          screenshot a little after the last one */
-      if (g_frame >= 30 && g_frame % 6 == 0 && script_pos < script_len)
-        do_action(script_action(script[script_pos++]));
+      if (g_frame >= 30 && g_frame % 6 == 0 && script_pos < script_len) {
+        char c = script[script_pos++];
+        if (c == 'J' || c == 'H' || c == 'Z') /* the left stick: right down, half down, let go */
+          g_stick[1] = c == 'J' ? 1.0f : c == 'H' ? 0.6f : 0.0f;
+        else if (islower((unsigned char)c) || isdigit((unsigned char)c) || c == '_')
+          search_type(c == '_' ? ' ' : c); /* typed into the search box */
+        else
+          do_action(script_action(c));
+      }
       if (script_pos >= script_len && !shot_frame) shot_frame = g_frame + 45;
       if (shot_frame && g_frame >= shot_frame) {
         SDL_Surface *shot = SDL_CreateRGBSurfaceWithFormat(0, W, H, 24, SDL_PIXELFORMAT_BGR24);
@@ -1865,6 +2309,11 @@ int main(int argc, char *argv[]) {
                       (double)SDL_GetPerformanceFrequency();
     SDL_RenderPresent(g_ren);
 
+    if (quick && !lively) { /* the stick is moving a list: keep the frames coming evenly */
+      double ms = (double)(SDL_GetPerformanceCounter() - frame_start) * 1000.0 /
+                  (double)SDL_GetPerformanceFrequency();
+      if (ms < 14.0) SDL_Delay((Uint32)(16.0 - ms));
+    }
     if (lively) {
       /* Hold about 60 frames a second where presenting doesn't already wait
          for the screen, and note how long frames take: the log is the only
