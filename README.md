@@ -64,8 +64,11 @@ folder load, renders one to a picture, or times it.
 ## How Google Drive works
 
 GuZic starts with music in a folder on the console or a USB drive, which needs
-no account and no setup. Google Drive is optional: choose it under settings
-(music source, or google account) and the sign-in screen appears.
+no account and no setup. Google Drive is optional and hidden until it has been
+set up: once a `config.json` is in place (see below), settings gains "music
+source" and "google account" rows, and choosing Drive there shows the sign-in
+screen. Without that file the app is a local music player and never mentions
+Drive.
 
 1. **Sign-in.** The app shows a QR code. Scanning it with a phone on the same
    Wi-Fi opens Google's consent screen (read-only Drive access). Google

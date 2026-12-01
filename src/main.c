@@ -423,7 +423,7 @@ static void ensure_source(void) {
     }
     /* Not signed in. What was downloaded before still plays; signing in
        again is in settings. With nothing downloaded, fall back to folders. */
-    if (g_settings.chosen) return;
+    if (g_settings.chosen && g_configured) return;
     g_settings.source = SOURCE_LOCAL;
     settings_save();
   }
@@ -1557,10 +1557,27 @@ static void draw_playing(void) {
 
 enum { SET_SOURCE, SET_FOLDER, SET_SYNC, SET_VIZ, SET_LYRICS, SET_THEME, SET_ART, SET_UPDATE, SET_SIGNOUT, SET_COUNT };
 
+/* Google Drive only shows where a config.json has set it up; without one the
+   app is a player for music on the console and nothing mentions Drive. */
+static bool set_hidden(int i) {
+  return !g_configured && (i == SET_SOURCE || i == SET_SIGNOUT);
+}
+
+static void settings_step(int delta) {
+  for (int i = g_set_sel + delta; i >= 0 && i < SET_COUNT; i += delta)
+    if (!set_hidden(i)) {
+      g_set_sel = i;
+      return;
+    }
+}
+
 static void draw_settings(void) {
   draw_pivots();
   bool local = g_settings.source == SOURCE_LOCAL;
+  if (set_hidden(g_set_sel)) settings_step(1);
+  int shown = 0;
   for (int i = 0; i < SET_COUNT; i++) {
+    if (set_hidden(i)) continue;
     const char *label = "", *hint = "";
     char        value[600] = "";
     switch (i) {
@@ -1614,7 +1631,7 @@ static void draw_settings(void) {
       hint = auth_state() == AUTH_OK ? "press to sign out" : "press to sign in with your phone and play music from google drive";
       break;
     }
-    int  y   = LIST_TOP - 6 + i * 68;
+    int  y   = LIST_TOP - 6 + shown++ * 68;
     bool sel = i == g_set_sel;
     if (sel) grad(MARGIN - 14, y, 8, 62);
     text(font(sel ? REGULAR : LIGHT, 36), T()->text, MARGIN + 14, y, 560, label);
@@ -1772,7 +1789,8 @@ static void draw_pick(void) {
   text(font(SEMI, 32), T()->text, MARGIN, BAR_TOP + 26, W - 2 * MARGIN, use);
   text(font(LIGHT, 24), T()->dim, MARGIN, BAR_TOP + 76, W - 2 * MARGIN,
        local && !source_ready()
-           ? "Pick the folder that holds your MP3 and FLAC files. A USB drive shows up as /mnt/usb0. Google Drive can be added in settings."
+           ? (g_configured ? "Pick the folder that holds your MP3 and FLAC files. A USB drive shows up as /mnt/usb0. Google Drive can be added in settings."
+                           : "Pick the folder that holds your MP3 and FLAC files. A USB drive shows up as /mnt/usb0.")
            : "MP3 and FLAC files in the chosen folder, and in the folders inside it, become your library.");
   text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116,
              "Cross: open folder     Circle: back     Triangle: choose");
@@ -2042,10 +2060,10 @@ static void do_action(Action a) {
   } else if (scr == SCR_SETTINGS) {
     switch (a) {
     case ACT_UP:
-      if (g_set_sel > 0) g_set_sel--;
+      settings_step(-1);
       break;
     case ACT_DOWN:
-      if (g_set_sel < SET_COUNT - 1) g_set_sel++;
+      settings_step(1);
       break;
     case ACT_OK:
     case ACT_RIGHT: settings_activate(); break;
