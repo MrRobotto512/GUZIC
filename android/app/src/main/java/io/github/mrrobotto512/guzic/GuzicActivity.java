@@ -73,6 +73,30 @@ public class GuzicActivity extends SDLActivity {
         }
     }
 
+    /**
+     * Called from picker.c. The top folders of the memory cards and USB
+     * drives, one per line. Android gives each app a folder of its own on
+     * every card, "<card>/Android/data/<package>/files"; the card is what
+     * comes before "/Android/".
+     */
+    public String cardRoots() {
+        StringBuilder all = new StringBuilder();
+        try {
+            for (File f : getExternalFilesDirs(null)) {
+                if (f == null) continue;
+                String p = f.getAbsolutePath();
+                int cut = p.indexOf("/Android/");
+                if (cut <= 0) continue;
+                p = p.substring(0, cut);
+                if (p.startsWith("/storage/emulated/")) continue; // the tablet's own storage
+                all.append(p).append('\n');
+            }
+        } catch (Exception e) {
+            android.util.Log.e("GuZic", "could not ask where the cards are", e);
+        }
+        return all.toString();
+    }
+
     private static String read(File f) {
         try (InputStream in = new FileInputStream(f)) {
             byte[] b = new byte[256];

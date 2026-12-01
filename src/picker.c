@@ -16,6 +16,10 @@
 
 #include "cJSON.h"
 
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
+
 #define MAX_DEPTH 32
 
 typedef struct {
@@ -116,17 +120,38 @@ static void load_local(void) {
 #if defined(__ANDROID__)
     /* The tablet's own storage, then any memory cards beside it. */
     static const char *const roots[] = {"/storage/emulated/0"};
-    DIR *cards = opendir("/storage");
-    for (struct dirent *e; cards && (e = readdir(cards));) {
-      char path[300];
-      if (e->d_name[0] == '.' || !strcmp(e->d_name, "emulated") || !strcmp(e->d_name, "self")) continue;
-      snprintf(path, sizeof path, "/storage/%s", e->d_name);
-      DIR *d = opendir(path);
-      if (!d) continue;
-      closedir(d);
-      add_entry(&cap, path, path);
+    /* An app may not list /storage itself, so Android is asked where the
+       cards are (one path per line). */
+    JNIEnv   *env  = SDL_AndroidGetJNIEnv();
+    jobject   act  = SDL_AndroidGetActivity();
+    jclass    cls  = (*env)->GetObjectClass(env, act);
+    jmethodID m    = (*env)->GetMethodID(env, cls, "cardRoots", "()Ljava/lang/String;");
+    jstring   js   = m ? (jstring)(*env)->CallObjectMethod(env, act, m) : NULL;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    const char *all = js ? (*env)->GetStringUTFChars(env, js, NULL) : NULL;
+    for (const char *p = all; p && *p;) {
+      char   path[600];
+      size_t n = strcspn(p, "\n");
+      if (n > 0 && n < sizeof path) {
+        memcpy(path, p, n);
+        path[n] = 0;
+        DIR *d = opendir(path);
+        if (d) {
+          char label[640];
+          closedir(d);
+          snprintf(label, sizeof label, "memory card  %s", path);
+          add_entry(&cap, path, label);
+        } else {
+          log_msg("picker: cannot open the card at %s", path);
+        }
+      }
+      p += n;
+      if (*p) p++;
     }
-    if (cards) closedir(cards);
+    if (all) (*env)->ReleaseStringUTFChars(env, js, all);
+    if (js) (*env)->DeleteLocalRef(env, js);
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
 #elif defined(__linux__)
     static const char *const roots[] = {"/home", "/mnt", "/media", "/"};
 #else
