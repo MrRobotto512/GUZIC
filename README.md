@@ -2,16 +2,57 @@
 
 # GuZic
 
-A music player for jailbroken PS5s. It plays MP3 and FLAC files mirrored from
-a Google Drive folder or read from a folder on the console, with an interface
-in the style of the Zune desktop software. It draws with the console's
-graphics chip, through OpenGL. The same source also builds for Linux, which
-is where most development and testing happens.
+A music player for jailbroken PS5s. It plays the MP3 and FLAC files in a
+folder on the console or on a USB drive, with an interface in the style of the
+Zune desktop software, a search, lyrics and eleven visualizers. It draws with
+the console's graphics chip, through OpenGL. The same source also builds for
+Linux, which is where most development and testing happens.
+
+![The collection: artists, albums and songs](docs/screens/collection.png)
+
+| | | |
+|---|---|---|
+| ![Search](docs/screens/search.png) | ![Now playing](docs/screens/now-playing.png) | ![Settings](docs/screens/settings.png) |
+| ![MilkDrop](docs/screens/milkdrop.png) | ![Warp](docs/screens/warp.png) | ![Spectrum](docs/screens/spectrum.png) |
+| ![Ribbon](docs/screens/ribbon.png) | ![Nebula](docs/screens/nebula.png) | ![Earth](docs/screens/earth.png) |
+
+## Install
+
+GuZic is a native PS5 app with its own home-screen tile. It needs a jailbroken
+console running etaHEN (or another loader) with Shadow Mount+, which is what
+turns app folders into tiles.
+
+- **From ProsperoStore:** find GuZic under Music & audio and install it.
+- **By hand:** download `PPSA84851.zip` from the
+  [latest release](https://github.com/MrRobotto512/GUZIC/releases/latest),
+  unzip it, and copy the `PPSA84851` folder to `/data/homebrew/` on the
+  console (over FTP, or from a USB drive with a file manager). The tile
+  appears the next time the console is on its home screen.
+
+## Getting started
+
+1. Put your music on the console (anywhere under `/data`) or on a USB drive.
+   MP3 and FLAC files are played; folders can be nested however you like.
+2. Start GuZic. The first screen is a folder list: `/data` is the console's
+   own storage and `/mnt/usb0` is the first USB drive. Open folders with
+   Cross until you are in the one that holds your music, then press Triangle.
+3. GuZic reads the files' tags and builds the collection. Pick an artist,
+   album or song and press Cross to play.
+4. L1 / R1 move between collection, search, now playing and settings. On now
+   playing, up and down change the visualizer and Cross makes it fill the
+   screen.
+
+To use a different folder later, or to rescan after adding music, open
+settings (Options). Album covers come from the pictures inside the files, or
+from a `cover.jpg` beside them. Lyrics come from a `.lrc` file beside a song.
 
 ## What it does
 
 - **Collection**: artists, albums and songs side by side, built from the
-  files' tags (ID3v2/ID3v1 and FLAC comments) with embedded cover art.
+  files' tags (ID3v2/ID3v1 and FLAC comments) with embedded cover art. The
+  left stick runs through long lists quickly and shows the letter reached.
+- **Search**: an on-screen keyboard that finds artists, albums and songs as
+  you type; several words narrow it down, and accents are ignored.
 - **Now playing**: eleven visualizers, each framed with the track details or
   filling the screen: a Zune-style drifting wall of album covers; Winamp-style
   spectrum, oscilloscope and fire; "warp", a feedback visualizer in the
@@ -22,8 +63,9 @@ is where most development and testing happens.
 - **Lyrics**: from a `.lrc` file beside the song, from the song file itself,
   or, if switched on in settings, from [LRCLIB](https://lrclib.net), which is
   sent the song's title, artist, album and length.
-- **Music source**: a Google Drive folder, downloaded once and kept in sync,
-  or a folder on the console that is played in place.
+- **Music source**: a folder on the console or a USB drive, played in place.
+  Optionally, for people who set it up themselves, a Google Drive folder that
+  is downloaded once and kept in sync (see below).
 - **Themes**: pink-to-orange by default, with more in settings.
 - **Updates**: checks this repository's GitHub releases and installs a newer
   build from settings.
@@ -103,16 +145,18 @@ client; none is shipped with the app.
 Google shows an "unverified app" warning at sign-in. That is expected for a
 personal project; choose Advanced and continue.
 
-## Install on the PS5
+## Where things are kept
 
-GuZic runs as its own app with a home-screen tile:
+The app itself is in `/data/homebrew/PPSA84851/`. Its settings, library
+index, artwork cache, logs and (for Google Drive) sign-in and downloaded music
+are in `/data/homebrew/GuZic/`, which is also where `config.json` goes.
+Deleting the app leaves that folder; delete it too for a clean start.
+
+When building from source,
 
     make -f Makefile.app deploy PS5_HOST=<console address>
 
-uploads the app folder to `/data/homebrew/PPSA84851/`, where Shadow Mount+
-picks it up and adds the tile. Put `config.json` in `/data/homebrew/GuZic/`;
-the app keeps its sign-in, library index, downloaded music, artwork cache and
-logs in that folder too.
+uploads the app folder to the console.
 
 ## Controls
 
@@ -165,8 +209,10 @@ Homebrew Launcher (`homebrew.js`).
 
 1. Raise `APP_VERSION` in `src/app.h` and `contentVersion` in
    `app/sce_sys/param.json`.
-2. Build the PS5 app and publish a GitHub release tagged `v<version>` with
-   `build-app/PPSA84851/eboot.bin` attached under the name `eboot.bin`.
+2. Build with `make -f Makefile.app package` and publish a GitHub release
+   tagged `v<version>` with two files attached: `PPSA84851.zip` (the whole app
+   folder, which stores and new installs use) and `PPSA84851/eboot.bin` under
+   the name `eboot.bin` (which the app's own updater uses).
 
 Consoles see the new version in settings under "software update". The update
 replaces the program only; new fonts or other files in `assets/`, and changes

@@ -4,6 +4,7 @@
 #   export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 #   make -f Makefile.app            # -> build-app/PPSA84851/
 #   make -f Makefile.app deploy     # upload it to /data/homebrew/PPSA84851
+#   make -f Makefile.app package    # PPSA84851.zip, the file attached to a release
 #
 # The payload SDK has no tools for apps. The native-app kit inside Forwarder
 # Manager (github.com/heydemoura/ps5-forwarder-manager, GPL-3.0) supplies the
@@ -116,7 +117,13 @@ deploy: all
 # rebuild what includes a header when the header changes
 -include $(OBJS:.o=.d)
 
+# The release file: a .zip with the app folder at its top, as stores and
+# people installing by hand expect it.
+package: all
+	rm -f $(OUT)/$(APP_ID).zip
+	cd $(OUT) && python3 -c "import shutil; shutil.make_archive('$(APP_ID)', 'zip', '.', '$(APP_ID)')"
+
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all deploy clean
+.PHONY: all deploy package clean
