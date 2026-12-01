@@ -150,7 +150,7 @@ void settings_load(void) {
     copy_str(root, "root_path", g_settings.root_path, sizeof g_settings.root_path);
   }
   copy_str(root, "local_path", g_settings.local_path, sizeof g_settings.local_path);
-  g_settings.source     = get_int(root, "source", SOURCE_DRIVE) == SOURCE_LOCAL ? SOURCE_LOCAL : SOURCE_DRIVE;
+  g_settings.source     = get_int(root, "source", SOURCE_LOCAL) == SOURCE_DRIVE ? SOURCE_DRIVE : SOURCE_LOCAL;
   g_settings.visualizer = get_int(root, "visualizer", 0);
   g_settings.theme      = get_int(root, "theme", 0);
   g_settings.viz_full   = get_int(root, "viz_full", 0) != 0;

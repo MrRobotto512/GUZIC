@@ -63,6 +63,10 @@ folder load, renders one to a picture, or times it.
 
 ## How Google Drive works
 
+GuZic starts with music in a folder on the console or a USB drive, which needs
+no account and no setup. Google Drive is optional: choose it under settings
+(music source, or google account) and the sign-in screen appears.
+
 1. **Sign-in.** The app shows a QR code. Scanning it with a phone on the same
    Wi-Fi opens Google's consent screen (read-only Drive access). Google
    redirects to the static page in `docs/`, which forwards the one-time code
@@ -74,6 +78,9 @@ folder load, renders one to a picture, or times it.
    deleted from Drive.
 
 ## One-time setup for Google Drive
+
+Only needed if you want Google Drive. Each person uses their own Google
+client; none is shipped with the app.
 
 1. Turn on GitHub Pages for this repository (`main` branch, `/docs` folder).
    The resulting address, for example `https://NAME.github.io/REPO/`, is the

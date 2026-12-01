@@ -384,6 +384,7 @@ enum { PIVOT_COLLECTION, PIVOT_SEARCH, PIVOT_PLAYING, PIVOT_SETTINGS, PIVOT_COUN
 
 static bool g_configured;
 static bool g_picking;
+static bool g_signing; /* the Google sign-in screen, asked for from settings */
 static bool g_was_signed;
 static int  g_pivot;
 static int  g_pick_sel, g_pick_scroll;
@@ -392,10 +393,7 @@ static int  g_set_sel;
 
 static Screen current_screen(void) {
   if (g_picking) return SCR_PICK;
-  if (g_settings.source == SOURCE_DRIVE) {
-    if (!g_configured) return SCR_SETUP;
-    if (auth_state() != AUTH_OK) return SCR_SIGNIN;
-  }
+  if (g_signing) return g_configured ? SCR_SIGNIN : SCR_SETUP;
   if (!source_ready()) return SCR_PICK;
   return g_pivot == PIVOT_PLAYING ? SCR_PLAYING : g_pivot == PIVOT_SETTINGS ? SCR_SETTINGS
          : g_pivot == PIVOT_SEARCH ? SCR_SEARCH : SCR_COLLECTION;
@@ -412,28 +410,47 @@ static void restart_sync(void) {
   sync_start();
 }
 
-/* Gets the current music source going: sign in, pick a folder, or sync. */
+/* Gets the current music source going: pick a folder, or sync. Music on this
+   console is where everyone starts; Google Drive is added from settings. */
 static void ensure_source(void) {
-  if (g_settings.source == SOURCE_LOCAL) {
-    if (g_settings.local_path[0])
-      restart_sync();
-    else
-      open_picker(true);
-    return;
+  if (g_settings.source == SOURCE_DRIVE) {
+    if (g_configured && auth_state() == AUTH_OK) {
+      if (g_settings.chosen)
+        restart_sync();
+      else
+        open_picker(false);
+      return;
+    }
+    /* Not signed in. What was downloaded before still plays; signing in
+       again is in settings. With nothing downloaded, fall back to folders. */
+    if (g_settings.chosen) return;
+    g_settings.source = SOURCE_LOCAL;
+    settings_save();
   }
-  if (!g_configured) return; /* the setup screen explains */
-  if (auth_state() != AUTH_OK) {
-    if (auth_state() != AUTH_WAITING) auth_start_signin();
-  } else if (g_settings.chosen) {
+  if (g_settings.local_path[0])
     restart_sync();
-  } else {
-    open_picker(false);
-  }
+  else
+    open_picker(true);
 }
 
-static void use_local_source(void) {
+/* Shows the Google sign-in screen. The music source only changes to Google
+   Drive once the sign-in has worked, so backing out changes nothing. */
+static void begin_signin(void) {
+  g_signing = true;
+  if (g_configured && auth_state() != AUTH_WAITING) auth_start_signin();
+}
+
+static void cancel_signin(void) {
+  g_signing = false;
   auth_stop();
-  g_settings.source = SOURCE_LOCAL;
+}
+
+static void use_drive_source(void) {
+  if (!g_configured || auth_state() != AUTH_OK) {
+    begin_signin();
+    return;
+  }
+  g_settings.source = SOURCE_DRIVE;
   settings_save();
   ensure_source();
 }
@@ -472,11 +489,17 @@ static void pick_choose(void) {
 }
 
 static void pick_cancel(void) {
-  if (picker_is_local() && !g_settings.local_path[0]) {
+  if (picker_is_local() && !g_settings.local_path[0] && g_settings.chosen) {
     /* backing out of the first local pick returns to Google Drive */
     g_settings.source = SOURCE_DRIVE;
     settings_save();
     g_picking = false;
+    ensure_source();
+  } else if (!picker_is_local() && !g_settings.chosen && g_settings.source == SOURCE_DRIVE) {
+    /* backing out of the first Drive pick returns to this console's folders */
+    g_picking = false;
+    g_settings.source = SOURCE_LOCAL;
+    settings_save();
     ensure_source();
   } else if (source_ready()) {
     g_picking = false;
@@ -1543,8 +1566,8 @@ static void draw_settings(void) {
     switch (i) {
     case SET_SOURCE:
       label = "music source";
-      snprintf(value, sizeof value, "%s", local ? "this console" : "google drive");
-      hint = "where the music comes from";
+      snprintf(value, sizeof value, "%s", local ? "this console or a usb drive" : "google drive");
+      hint = local ? "press to use google drive instead (asks you to sign in)" : "press to use folders on this console instead";
       break;
     case SET_FOLDER:
       label = "music folder";
@@ -1587,8 +1610,8 @@ static void draw_settings(void) {
     case SET_SIGNOUT:
       label = "google account";
       snprintf(value, sizeof value, "%s",
-               !g_configured ? "not set up" : auth_state() == AUTH_OK ? "signed in" : "signed out");
-      hint = "press to sign out";
+               !g_configured ? "not set up" : auth_state() == AUTH_OK ? "signed in" : "not signed in");
+      hint = auth_state() == AUTH_OK ? "press to sign out" : "press to sign in with your phone and play music from google drive";
       break;
     }
     int  y   = LIST_TOP - 6 + i * 68;
@@ -1609,13 +1632,17 @@ static void settings_activate(void) {
   bool local = g_settings.source == SOURCE_LOCAL;
   switch (g_set_sel) {
   case SET_SOURCE:
-    g_settings.source = local ? SOURCE_DRIVE : SOURCE_LOCAL;
-    settings_save();
-    ensure_source();
+    if (local) {
+      use_drive_source();
+    } else {
+      g_settings.source = SOURCE_LOCAL;
+      settings_save();
+      ensure_source();
+    }
     break;
   case SET_FOLDER:
     if (!local && (!g_configured || auth_state() != AUTH_OK))
-      ensure_source();
+      begin_signin();
     else
       open_picker(local);
     break;
@@ -1649,8 +1676,9 @@ static void settings_activate(void) {
       sync_stop();
       auth_signout();
       g_was_signed = false;
-      if (!local) auth_start_signin();
       toast("Signed out of Google.");
+    } else {
+      begin_signin();
     }
     break;
   }
@@ -1660,12 +1688,13 @@ static void settings_activate(void) {
 
 static void draw_setup(void) {
   draw_wordmark();
-  text(font(LIGHT, 84), T()->text, MARGIN - 4, 70, 0, "welcome");
+  text(font(LIGHT, 84), T()->text, MARGIN - 4, 70, 0, "google drive");
   text(font(LIGHT, 40), T()->text, MARGIN, 330, 0, "Google Drive is not set up on this console yet.");
   text(font(LIGHT, 30), T()->dim, MARGIN, 410, 0,
        "It needs a config.json with client_id, client_secret and redirect_uri (see the README).");
   text(font(LIGHT, 30), T()->dim, MARGIN, 460, 0, "Copy it into the GuZic folder and start GuZic again.");
-  text(font(REGULAR, 34), T()->a, MARGIN, 600, 0, "Options: play music from a folder on this console instead");
+  text(font(LIGHT, 30), T()->dim, MARGIN, 510, 0, "Music in folders on this console or a USB drive needs none of this.");
+  text(font(REGULAR, 34), T()->a, MARGIN, 600, 0, "Circle: back");
 }
 
 static void draw_signin(void) {
@@ -1674,7 +1703,7 @@ static void draw_signin(void) {
   if (auth_state() != AUTH_WAITING) {
     text(font(LIGHT, 44), T()->b, MARGIN, 380, 0, "Sign-in could not start");
     text(font(LIGHT, 32), T()->dim, MARGIN, 460, 0, auth_error());
-    text(font(REGULAR, 28), T()->dim, MARGIN, 560, 0, "Cross: try again     Options: use a folder on this console");
+    text(font(REGULAR, 28), T()->dim, MARGIN, 560, 0, "Cross: try again     Circle: back");
     return;
   }
   const char *url = auth_signin_url();
@@ -1701,7 +1730,7 @@ static void draw_signin(void) {
   text(font(LIGHT, 26), T()->dim, tx, 620, 0, "Or open this address on your phone:");
   text(font(REGULAR, 32), T()->a, tx, 660, 0, url);
   text(font(LIGHT, 26), T()->dim, tx, 780, 0, "GuZic only ever reads from your Drive.");
-  text(font(REGULAR, 24), T()->dim, tx, 840, 0, "Options: use a folder on this console instead");
+  text(font(REGULAR, 24), T()->dim, tx, 840, 0, "Circle: back");
 }
 
 static void draw_pick(void) {
@@ -1714,7 +1743,7 @@ static void draw_pick(void) {
 
   int n = picker_count();
   if (picker_loading()) {
-    text_center(font(LIGHT, 40), T()->dim, 500, "reading google drive...");
+    text_center(font(LIGHT, 40), T()->dim, 500, local ? "reading..." : "reading google drive...");
   } else if (picker_error()[0]) {
     text_center(font(LIGHT, 40), T()->b, 470, picker_error());
     text_center(font(REGULAR, 26), T()->dim, 540, "Cross: try again");
@@ -1742,7 +1771,9 @@ static void draw_pick(void) {
                                           : "Triangle: use my whole Drive");
   text(font(SEMI, 32), T()->text, MARGIN, BAR_TOP + 26, W - 2 * MARGIN, use);
   text(font(LIGHT, 24), T()->dim, MARGIN, BAR_TOP + 76, W - 2 * MARGIN,
-       "MP3 and FLAC files in the chosen folder, and in the folders inside it, become your library.");
+       local && !source_ready()
+           ? "Pick the folder that holds your MP3 and FLAC files. A USB drive shows up as /mnt/usb0. Google Drive can be added in settings."
+           : "MP3 and FLAC files in the chosen folder, and in the folders inside it, become your library.");
   text_right(font(REGULAR, 20), T()->dim, W - MARGIN, BAR_TOP + 116,
              "Cross: open folder     Circle: back     Triangle: choose");
   draw_toast();
@@ -1916,8 +1947,8 @@ static void do_action(Action a) {
   show_caption(); /* any button brings the full-screen caption back for a moment */
 
   if (scr == SCR_SETUP || scr == SCR_SIGNIN) {
-    if (a == ACT_OPTIONS)
-      use_local_source();
+    if (a == ACT_OPTIONS || a == ACT_BACK)
+      cancel_signin();
     else if (a == ACT_OK && scr == SCR_SIGNIN && auth_state() != AUTH_WAITING)
       auth_start_signin();
     return;
@@ -2116,7 +2147,7 @@ int main(int argc, char *argv[]) {
 
   g_lib = lib_load();
   build_index();
-  if (g_settings.source == SOURCE_DRIVE && g_configured) auth_load();
+  if (g_configured) auth_load();
   g_was_signed = auth_state() == AUTH_OK;
   ensure_source();
   update_check(); /* quietly, so a new version can be announced */
@@ -2230,12 +2261,16 @@ int main(int argc, char *argv[]) {
     bool signed_in = auth_state() == AUTH_OK;
     if (signed_in && !g_was_signed) {
       auth_stop();
+      if (g_signing) { /* signed in from settings: Google Drive becomes the source */
+        g_signing         = false;
+        g_settings.source = SOURCE_DRIVE;
+        settings_save();
+        g_pivot = PIVOT_COLLECTION;
+      }
       if (g_settings.source == SOURCE_DRIVE) ensure_source();
     }
-    if (!signed_in && g_was_signed && g_configured && g_settings.source == SOURCE_DRIVE) {
-      toast("Google sign-in expired.");
-      auth_start_signin();
-    }
+    if (!signed_in && g_was_signed && g_configured && g_settings.source == SOURCE_DRIVE)
+      toast("Google sign-in expired. Sign in again in settings.");
     g_was_signed = signed_in;
 
     Library *fresh = sync_take_library();
