@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <SDL.h>
 
@@ -210,6 +211,9 @@ static int install_thread(void *arg) {
   if (!g_sha[0]) log_msg("update: github gave no checksum; only the size was checked");
 
 #ifdef DT_APP
+  /* A downloaded file is created without permission to run, and the console
+   * refuses to start a program like that: the app would never open again. */
+  if (chmod(fresh, 0777) != 0) log_msg("update: could not mark the new version as a program");
   remove(backup);
   if (rename(target, backup) != 0 || rename(fresh, target) != 0) {
     rename(backup, target); /* put the old one back if only the first step worked */
